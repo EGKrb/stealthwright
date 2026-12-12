@@ -23,6 +23,7 @@ FRAME_DISPATCHER = "packages/playwright-core/src/server/dispatchers/frameDispatc
 PAGE_DISPATCHER = "packages/playwright-core/src/server/dispatchers/pageDispatcher.ts"
 CONTEXT_DISPATCHER = "packages/playwright-core/src/server/dispatchers/browserContextDispatcher.ts"
 CR_BROWSER = "packages/playwright-core/src/server/chromium/crBrowser.ts"
+BROWSER_CONTEXT = "packages/playwright-core/src/server/browserContext.ts"
 BINDINGS_CONTROLLER_SOURCE = "packages/playwright-core/src/generated/bindingsControllerSource.ts"
 
 
@@ -317,6 +318,30 @@ HEADLESS_USER_AGENT = """\
         }
 """
 
+# Headless: a screen with the work area of the desktop (taskbar or menu bar), a window that fills
+# it, and pages of the window's size instead of Playwright's 1280x720 viewport, on a screen of the
+# same size with no taskbar. Scrollbars are shown, as in a window.
+HEADLESS_SCREEN_HELPER = """\
+function swHeadlessScreen(args) {
+  if (process.env.STEALTHWRIGHT_KEEP_HEADLESS_SCREEN || args.some((a) => a.startsWith("--window-size") || a.startsWith("--screen-info")))
+    return [];
+  const width = 1920, height = 1080;
+  const top = process.platform === "darwin" ? 25 : process.platform === "linux" ? 32 : 0;
+  const bottom = process.platform === "win32" ? 48 : 0;
+  const workArea = (top ? ` workAreaTop=${top}` : "") + (bottom ? ` workAreaBottom=${bottom}` : "");
+  return [`--screen-info={0,0 ${width}x${height}${workArea}}`, `--window-position=0,${top}`, `--window-size=${width},${height - top - bottom}`];
+}
+"""
+
+HEADLESS_ARGUMENTS = """\
+          chromeArguments.push("--headless");
+          chromeArguments.push(
+            "--mute-audio",
+            "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4"
+          );
+          chromeArguments.push(...swHeadlessScreen(args));
+"""
+
 BLINK_FEATURES_MERGE = """\
         chromeArguments.push(...args);
         const swDisabledBlinkFeatures = /* @__PURE__ */ new Set(["AutomationControlled"]);
@@ -363,6 +388,28 @@ def driver_patches(binding_name: str, controller_name: str) -> list[Patch]:
         "        chromeArguments.push(...args);\n        return chromeArguments;\n      }\n      async waitForReadyState(",
         BLINK_FEATURES_MERGE,
     ))
+
+    patches += [
+        Patch("headless screen helper", CR_BROWSER, "function shouldProxyLoopback(bypass) {", HEADLESS_SCREEN_HELPER + "function shouldProxyLoopback(bypass) {"),
+        Patch(
+            "headless screen and scrollbars",
+            CHROMIUM,
+            '          chromeArguments.push("--headless");\n          chromeArguments.push(\n            "--hide-scrollbars",\n            "--mute-audio",\n'
+            '            "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4"\n          );\n',
+            HEADLESS_ARGUMENTS,
+        ),
+        Patch(
+            "headless default viewport",
+            BROWSER_CONTEXT,
+            "  if (!options.viewport && !options.noDefaultViewport)\n    options.viewport = { width: 1280, height: 720 };\n",
+            "  if (!options.viewport && !options.noDefaultViewport) {\n"
+            '    if (browserOptions.name === "chromium" && !browserOptions.headful && options.deviceScaleFactor === void 0 && !options.isMobile && !process.env.STEALTHWRIGHT_KEEP_HEADLESS_SCREEN)\n'
+            "      options.noDefaultViewport = true;\n"
+            "    else\n"
+            "      options.viewport = { width: 1280, height: 720 };\n"
+            "  }\n",
+        ),
+    ]
 
     # Worker contexts are found without Runtime.enable.
     patches.append(Patch(

@@ -42,6 +42,7 @@ produit jamais un driver à moitié patché.
 | `Runtime.enable` (workers, service workers) | Jamais envoyé. Le contexte est retrouvé par `Runtime.evaluate("globalThis")`. |
 | `navigator.webdriver` | `--disable-blink-features=AutomationControlled`, fusionné avec un éventuel `--disable-blink-features` de l'utilisateur. |
 | Switches propres à l'automatisation | Retirés : `--disable-extensions`, `--disable-default-apps`, `--disable-component-update`, `--disable-popup-blocking`, `--disable-ipc-flooding-protection` (sans lui, plus de 200 `history.replaceState()` en 10 secondes passent tous, ce qu'une page voit). |
+| Fenêtre et écran du headless | Playwright donne une page de 1280×720 sur un écran de 1280×720 sans barre des tâches, ou, sans viewport, une fenêtre de 780×580 sur l'écran virtuel de 800×600. stealthwright déclare à Chrome un écran 1920×1080 avec la zone de travail du système (barre des tâches Windows de 48 px, barre de menus macOS de 25 px, barre GNOME de 32 px) et une fenêtre qui la remplit. Les pages prennent la taille de la fenêtre au lieu du viewport 1280×720, et les barres de défilement restent visibles (`--hide-scrollbars` est retiré). Un `viewport` explicite, un `--window-size` ou un `--screen-info` passé dans `args` reste prioritaire. |
 | Fonctionnalités Chromium désactivées par Playwright | `MediaRouter` et `ThirdPartyStoragePartitioning` restent actives, comme dans un vrai Chrome. Sans `MediaRouter`, Fingerprint classe le navigateur `chromium_automation` (vérifié en isolant chaque switch sur un Chrome lancé à la main). Sans partitionnement, une iframe de ce site, imbriquée dans un autre site, lit le stockage de la page (test `storagePartitioning` de rebrowser). |
 | Globaux `__playwright__binding__*` | Renommés en identifiants aléatoires tirés à chaque construction, et le binding n'est ajouté qu'au monde principal de chaque document. |
 | Fonction native sans nom laissée par `Runtime.addBinding` | Le contrôleur des bindings la récupère et supprime la globale, dans la foulée de son ajout. |
@@ -109,7 +110,14 @@ promesse renvoyée se résout normalement.
   n'y applique pas les remplacements d'user agent (l'option `user_agent` de Playwright non plus). Le
   switch `--user-agent` le corrigerait, mais il vide les Client Hints détaillées
   (`fullVersionList`, `platformVersion`). Les pages et les workers dédiés sont corrects.
-- `STEALTHWRIGHT_KEEP_HEADLESS_USER_AGENT=1` garde l'user agent `HeadlessChrome` d'origine.
+- `STEALTHWRIGHT_KEEP_HEADLESS_USER_AGENT=1` garde l'user agent `HeadlessChrome` d'origine, et
+  `STEALTHWRIGHT_KEEP_HEADLESS_SCREEN=1` l'écran, la fenêtre et le viewport 1280×720 de Playwright.
+- En headless, sans viewport explicite, les pages font la taille de la fenêtre (1902×936 sous
+  Windows) : les captures d'écran sont plus grandes que celles de Playwright et montrent les barres
+  de défilement.
+- `chromium-headless-shell` (le headless par défaut sans `channel`) n'a pas de cadre de fenêtre : la
+  page occupe toute la fenêtre, et `outerHeight` y vaut `innerHeight`. `channel="chrome"` ou
+  `channel="chromium"` n'ont pas ce défaut.
 - Le stockage des iframes tierces est partitionné, comme dans Chrome : contrairement à Playwright, une
   iframe d'un autre site ne partage pas le stockage qu'elle aurait en page principale.
 - Media Router actif : une page qui utilise Cast ou la Presentation API peut déclencher la recherche
@@ -140,8 +148,8 @@ document et l'user agent en headless (pages, workers, Client Hints).
 Résultats du 2026-12-12 (Chrome 158, Windows), stealthwright fenêtré avec `no_viewport=True` et
 headless : défis Cloudflare de scrapingcourse.com passés, leboncoin.fr (DataDome) chargé, BrowserScan
 « Normal », deviceandbrowserinfo.com « You are human! », bot.sannysoft.com sans échec, Fingerprint
-« Not detected », rebrowser-bot-detector entièrement vert (en headless, seul `viewport` reste jaune,
-faute de `no_viewport`). Playwright d'origine est bloqué par Cloudflare et détecté partout ailleurs.
+« Not detected », rebrowser-bot-detector entièrement vert, y compris en headless. CreepJS donne 0 %
+« headless » en fenêtré et 33 % en headless. Playwright d'origine est bloqué par Cloudflare et détecté partout ailleurs.
 
 `experiments/fp_bisect.py` lance Chrome à la main (sans automatisation pendant le chargement) avec un
 ensemble de switches choisi, et relève le verdict de Fingerprint : c'est ainsi que `MediaRouter` a été

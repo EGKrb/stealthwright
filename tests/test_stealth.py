@@ -107,3 +107,50 @@ def test_chrome_features_kept(page):
     assert "MediaRouter" not in disabled
     assert "ThirdPartyStoragePartitioning" not in disabled
     assert "--disable-ipc-flooding-protection" not in command_line
+
+
+GEOMETRY = """() => ({
+    inner: [innerWidth, innerHeight], outer: [outerWidth, outerHeight],
+    screen: [screen.width, screen.height], avail: [screen.availWidth, screen.availHeight],
+    scrollbar: innerWidth - document.documentElement.clientWidth,
+})"""
+
+
+@pytest.mark.skipif(not HEADLESS, reason="headless only")
+def test_headless_window_geometry(page, server):
+    """No 1280x720 viewport on a 1280x720 screen without taskbar, and scrollbars as in a window."""
+    page.goto(f"{server}/pages/detect.html")
+    page.evaluate("document.body.style.height = '5000px'", isolated_context=False)
+    g = page.evaluate(GEOMETRY, isolated_context=False)
+    assert g["inner"] != [1280, 720]
+    assert g["screen"] == [1920, 1080]
+    assert g["avail"][1] < g["screen"][1]  # a taskbar or a menu bar
+    assert g["outer"][0] <= g["avail"][0] and g["outer"][1] <= g["avail"][1]
+    assert g["inner"][1] < g["outer"][1]  # browser UI above the page (not in chromium-headless-shell)
+    assert g["scrollbar"] > 0
+
+
+def test_explicit_viewport_wins(stealth, server):
+    context = stealth.new_context(viewport={"width": 800, "height": 600})
+    page = context.new_page()
+    page.goto(f"{server}/pages/detect.html")
+    assert page.evaluate(GEOMETRY, isolated_context=False)["inner"] == [800, 600]
+    context.close()
+
+
+@pytest.mark.skipif(not HEADLESS, reason="headless only")
+def test_window_size_argument_wins(server):
+    from stealthwright.sync_api import sync_playwright
+
+    def run():
+        with sync_playwright() as p:
+            browser = p.chromium.launch(channel=CHANNEL, headless=True, args=["--window-size=1000,700"])
+            page = browser.new_page()
+            page.goto(f"{server}/pages/detect.html")
+            geometry = page.evaluate(GEOMETRY, isolated_context=False)
+            browser.close()
+            return geometry
+
+    with concurrent.futures.ThreadPoolExecutor(1) as executor:
+        geometry = executor.submit(run).result()
+    assert geometry["outer"] == [1000, 700]
