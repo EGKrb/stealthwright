@@ -403,6 +403,23 @@ def driver_patches(binding_name: str, controller_name: str) -> list[Patch]:
               HEADLESS_SCREEN_HELPER + HEADLESS_IDENTITY_HELPER + "function shouldProxyLoopback(bypass) {"),
         Patch("headless user agent switch", BROWSER_TYPE,
               "        return { executable, browserArguments, userDataDir, artifactsDir, tempDirectories };\n", HEADLESS_PREPARE),
+        # Without a channel nor an executable: the installed Google Chrome. Playwright's Chromium has no
+        # "Google Chrome" brand in its client hints (rebrowser-bot-detector: "Chrome for Testing"),
+        # and giving it that brand would be a lie that Widevine (missing from Chromium) gives away.
+        Patch(
+            "default to installed chrome (options)",
+            BROWSER_TYPE,
+            "        let { headless = true, downloadsPath, proxy } = options;\n",
+            "        let { headless = true, downloadsPath, proxy, channel } = options;\n"
+            '        if (this._name === "chromium" && !channel && !options.executablePath && !process.env.STEALTHWRIGHT_BUNDLED_CHROMIUM && swIsInstalled("chrome"))\n'
+            '          channel = "chrome";\n',
+        ),
+        Patch(
+            "default to installed chrome (result)",
+            BROWSER_TYPE,
+            "        return { ...options, headless, downloadsPath, proxy };\n",
+            "        return { ...options, headless, downloadsPath, proxy, channel };\n",
+        ),
         # Headless without a channel: the full Chromium (new headless, with a window frame) rather
         # than chromium-headless-shell, when it is installed.
         Patch(

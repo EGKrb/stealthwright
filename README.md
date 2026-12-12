@@ -48,7 +48,8 @@ produit jamais un driver à moitié patché.
 | Fonction native sans nom laissée par `Runtime.addBinding` | Le contrôleur des bindings la récupère et supprime la globale, dans la foulée de son ajout. |
 | `//# sourceURL=` des scripts d'init lus depuis un fichier | Retiré côté client. |
 | `HeadlessChrome/` dans l'user agent (headless) | `--headless` fait dire `HeadlessChrome/` à tous les user agents, y compris celui qu'un service worker reçoit du navigateur à son démarrage, hors de portée de CDP. Seul le switch `--user-agent` l'atteint, mais Chrome ne remplit alors que les Client Hints de base. Au premier lancement d'un exécutable, stealthwright le lance donc brièvement en headless sur une page locale (`--dump-dom`) qui écrit son user agent et toutes ses Client Hints, et garde le résultat en cache (`<temp>/stealthwright/identity-*.json`, une entrée par exécutable et par version ; environ 1 s, une seule fois). Le navigateur est ensuite lancé avec `--user-agent=…Chrome/<version>.0.0.0…`, et le driver redonne les Client Hints complètes aux pages, aux workers et aux service workers. Si la sonde échoue, le driver retombe sur une surcharge CDP (pages et workers dédiés seulement). Une option `user_agent` du contexte ou un `--user-agent` dans `args` reste prioritaire. |
-| Headless sans `channel` | Playwright prend `chromium-headless-shell`, qui n'a pas de cadre de fenêtre (`outerHeight` = `innerHeight`) et se déclare `HeadlessChrome` dans ses Client Hints. stealthwright prend le Chromium complet (nouveau headless) s'il est installé (`stealthwright install chromium` installe les deux). `STEALTHWRIGHT_HEADLESS_SHELL=1` garde le shell. |
+| Navigateur sans `channel` | Playwright prend son propre Chromium, qui n'a pas la marque « Google Chrome » dans ses Client Hints (rebrowser-bot-detector : « Chrome for Testing »). Lui donner cette marque serait un mensonge que trahit l'absence de Widevine. Sans `channel` ni `executable_path`, stealthwright prend donc le Google Chrome stable installé, en fenêtré comme en headless, et ne revient au Chromium de Playwright que si Chrome n'est pas installé. `STEALTHWRIGHT_BUNDLED_CHROMIUM=1` garde le Chromium de Playwright. |
+| Headless avec le Chromium de Playwright | Playwright prend `chromium-headless-shell`, qui n'a pas de cadre de fenêtre (`outerHeight` = `innerHeight`) et se déclare `HeadlessChrome` dans ses Client Hints. stealthwright prend le Chromium complet (nouveau headless) s'il est installé (`stealthwright install chromium` installe les deux). `STEALTHWRIGHT_HEADLESS_SHELL=1` garde le shell. |
 
 ### `isolated_context`
 
@@ -113,9 +114,9 @@ promesse renvoyée se résout normalement.
   Windows), et les captures d'écran aussi (barres de défilement exclues). Un viewport de 1280×720
   sur un écran de même taille est justement ce que les détecteurs repèrent ; passer `viewport=` pour
   une autre taille.
-- Le Chromium de Playwright (sans `channel`) n'a pas la marque « Google Chrome » dans ses Client
-  Hints, en fenêtré comme en headless : rebrowser-bot-detector le signale (`useragent`). Utiliser
-  `channel="chrome"`.
+- Sans Google Chrome installé (ou avec `channel="chromium"`), le Chromium de Playwright n'a pas la
+  marque « Google Chrome » ni Widevine : rebrowser-bot-detector le signale (`useragent`). Installer
+  Chrome (`stealthwright install chrome`).
 - Le stockage des iframes tierces est partitionné, comme dans Chrome : contrairement à Playwright, une
   iframe d'un autre site ne partage pas le stockage qu'elle aurait en page principale.
 - Media Router actif : une page qui utilise Cast ou la Presentation API peut déclencher la recherche

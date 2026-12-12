@@ -170,9 +170,11 @@ def test_screenshots_leave_scrollbars_out(page, server):
 
 
 @pytest.mark.skipif(not HEADLESS, reason="headless only")
-def test_headless_without_channel_uses_full_chromium(server):
+def test_headless_without_channel_uses_full_chromium(server, monkeypatch):
     """chromium-headless-shell has no window frame: outerHeight == innerHeight."""
     from stealthwright.sync_api import sync_playwright
+
+    monkeypatch.setenv("STEALTHWRIGHT_BUNDLED_CHROMIUM", "1")  # read by the driver when it starts
 
     def run():
         with sync_playwright() as p:
@@ -193,3 +195,33 @@ def test_headless_without_channel_uses_full_chromium(server):
     geometry, user_agent = result
     assert geometry["inner"][1] < geometry["outer"][1]
     assert "Headless" not in user_agent
+
+
+def test_installed_chrome_by_default(server):
+    """Without a channel, the installed Google Chrome: Playwright's Chromium has no "Google Chrome"
+    brand in its client hints, and no Widevine."""
+    from stealthwright.sync_api import sync_playwright
+
+    def run():
+        with sync_playwright() as p:
+            try:
+                chrome = p.chromium.launch(channel="chrome", headless=True)
+            except Exception:
+                return None
+            chrome_version = chrome.version
+            chrome.close()
+            browser = p.chromium.launch(headless=HEADLESS)
+            page = browser.new_page()
+            page.goto(f"{server}/pages/detect.html")
+            brands = page.evaluate("navigator.userAgentData.brands.map((b) => b.brand)", isolated_context=False)
+            version = browser.version
+            browser.close()
+            return chrome_version, version, brands
+
+    with concurrent.futures.ThreadPoolExecutor(1) as executor:
+        result = executor.submit(run).result()
+    if result is None:
+        pytest.skip("Google Chrome is not installed")
+    chrome_version, version, brands = result
+    assert version == chrome_version
+    assert "Google Chrome" in brands
