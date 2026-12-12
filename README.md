@@ -42,12 +42,13 @@ produit jamais un driver à moitié patché.
 | `Runtime.enable` (workers, service workers) | Jamais envoyé. Le contexte est retrouvé par `Runtime.evaluate("globalThis")`. |
 | `navigator.webdriver` | `--disable-blink-features=AutomationControlled`, fusionné avec un éventuel `--disable-blink-features` de l'utilisateur. |
 | Switches propres à l'automatisation | Retirés : `--disable-extensions`, `--disable-default-apps`, `--disable-component-update`, `--disable-popup-blocking`, `--disable-ipc-flooding-protection` (sans lui, plus de 200 `history.replaceState()` en 10 secondes passent tous, ce qu'une page voit). |
-| Fenêtre et écran du headless | Playwright donne une page de 1280×720 sur un écran de 1280×720 sans barre des tâches, ou, sans viewport, une fenêtre de 780×580 sur l'écran virtuel de 800×600. stealthwright déclare à Chrome un écran 1920×1080 avec la zone de travail du système (barre des tâches Windows de 48 px, barre de menus macOS de 25 px, barre GNOME de 32 px) et une fenêtre qui la remplit. Les pages prennent la taille de la fenêtre au lieu du viewport 1280×720, et les barres de défilement restent visibles (`--hide-scrollbars` est retiré). Un `viewport` explicite, un `--window-size` ou un `--screen-info` passé dans `args` reste prioritaire. |
+| Fenêtre et écran du headless | Playwright donne une page de 1280×720 sur un écran de 1280×720 sans barre des tâches, ou, sans viewport, une fenêtre de 780×580 sur l'écran virtuel de 800×600. stealthwright déclare à Chrome un écran 1920×1080 avec la zone de travail du système (barre des tâches Windows de 48 px, barre de menus macOS de 25 px, barre GNOME de 32 px) et une fenêtre qui la remplit. Les pages prennent la taille de la fenêtre au lieu du viewport 1280×720, et les barres de défilement restent visibles (`--hide-scrollbars` est retiré). Un `viewport` explicite, un `--window-size` ou un `--screen-info` passé dans `args` reste prioritaire. Sans viewport émulé, les captures d'écran s'arrêtent au bord des barres de défilement (`visualViewport`, mesuré dans le monde isolé). |
 | Fonctionnalités Chromium désactivées par Playwright | `MediaRouter` et `ThirdPartyStoragePartitioning` restent actives, comme dans un vrai Chrome. Sans `MediaRouter`, Fingerprint classe le navigateur `chromium_automation` (vérifié en isolant chaque switch sur un Chrome lancé à la main). Sans partitionnement, une iframe de ce site, imbriquée dans un autre site, lit le stockage de la page (test `storagePartitioning` de rebrowser). |
 | Globaux `__playwright__binding__*` | Renommés en identifiants aléatoires tirés à chaque construction, et le binding n'est ajouté qu'au monde principal de chaque document. |
 | Fonction native sans nom laissée par `Runtime.addBinding` | Le contrôleur des bindings la récupère et supprime la globale, dans la foulée de son ajout. |
 | `//# sourceURL=` des scripts d'init lus depuis un fichier | Retiré côté client. |
-| `HeadlessChrome/` dans l'user agent (headless) | Le driver lit une fois les vraies Client Hints du navigateur (dans une page `file://` d'un contexte jetable), puis envoie à chaque page et worker l'user agent `Chrome/<version>.0.0.0` avec ces Client Hints. Remplacer l'user agent seul viderait `navigator.userAgentData` : ce serait pire. Avec `chromium-headless-shell` (le headless par défaut sans `channel`), la marque `HeadlessChrome` est retirée des Client Hints. Une option `user_agent` passée au contexte reste prioritaire. |
+| `HeadlessChrome/` dans l'user agent (headless) | `--headless` fait dire `HeadlessChrome/` à tous les user agents, y compris celui qu'un service worker reçoit du navigateur à son démarrage, hors de portée de CDP. Seul le switch `--user-agent` l'atteint, mais Chrome ne remplit alors que les Client Hints de base. Au premier lancement d'un exécutable, stealthwright le lance donc brièvement en headless sur une page locale (`--dump-dom`) qui écrit son user agent et toutes ses Client Hints, et garde le résultat en cache (`<temp>/stealthwright/identity-*.json`, une entrée par exécutable et par version ; environ 1 s, une seule fois). Le navigateur est ensuite lancé avec `--user-agent=…Chrome/<version>.0.0.0…`, et le driver redonne les Client Hints complètes aux pages, aux workers et aux service workers. Si la sonde échoue, le driver retombe sur une surcharge CDP (pages et workers dédiés seulement). Une option `user_agent` du contexte ou un `--user-agent` dans `args` reste prioritaire. |
+| Headless sans `channel` | Playwright prend `chromium-headless-shell`, qui n'a pas de cadre de fenêtre (`outerHeight` = `innerHeight`) et se déclare `HeadlessChrome` dans ses Client Hints. stealthwright prend le Chromium complet (nouveau headless) s'il est installé (`stealthwright install chromium` installe les deux). `STEALTHWRIGHT_HEADLESS_SHELL=1` garde le shell. |
 
 ### `isolated_context`
 
@@ -106,18 +107,15 @@ promesse renvoyée se résout normalement.
 - Les erreurs de page sont lues par le débogueur : pour une erreur dont la page a redéfini `stack`,
   ce getter est appelé, ce que la page peut voir. Seulement avec un écouteur `pageerror`.
 - La console et les erreurs des service workers ne sont pas relevées (celles des workers dédiés oui).
-- En headless, le `navigator.userAgent` d'un **service worker** dit toujours `HeadlessChrome` : Chrome
-  n'y applique pas les remplacements d'user agent (l'option `user_agent` de Playwright non plus). Le
-  switch `--user-agent` le corrigerait, mais il vide les Client Hints détaillées
-  (`fullVersionList`, `platformVersion`). Les pages et les workers dédiés sont corrects.
 - `STEALTHWRIGHT_KEEP_HEADLESS_USER_AGENT=1` garde l'user agent `HeadlessChrome` d'origine, et
   `STEALTHWRIGHT_KEEP_HEADLESS_SCREEN=1` l'écran, la fenêtre et le viewport 1280×720 de Playwright.
 - En headless, sans viewport explicite, les pages font la taille de la fenêtre (1902×936 sous
-  Windows) : les captures d'écran sont plus grandes que celles de Playwright et montrent les barres
-  de défilement.
-- `chromium-headless-shell` (le headless par défaut sans `channel`) n'a pas de cadre de fenêtre : la
-  page occupe toute la fenêtre, et `outerHeight` y vaut `innerHeight`. `channel="chrome"` ou
-  `channel="chromium"` n'ont pas ce défaut.
+  Windows), et les captures d'écran aussi (barres de défilement exclues). Un viewport de 1280×720
+  sur un écran de même taille est justement ce que les détecteurs repèrent ; passer `viewport=` pour
+  une autre taille.
+- Le Chromium de Playwright (sans `channel`) n'a pas la marque « Google Chrome » dans ses Client
+  Hints, en fenêtré comme en headless : rebrowser-bot-detector le signale (`useragent`). Utiliser
+  `channel="chrome"`.
 - Le stockage des iframes tierces est partitionné, comme dans Chrome : contrairement à Playwright, une
   iframe d'un autre site ne partage pas le stockage qu'elle aurait en page principale.
 - Media Router actif : une page qui utilise Cast ou la Presentation API peut déclencher la recherche
@@ -148,8 +146,9 @@ document et l'user agent en headless (pages, workers, Client Hints).
 Résultats du 2026-12-12 (Chrome 158, Windows), stealthwright fenêtré avec `no_viewport=True` et
 headless : défis Cloudflare de scrapingcourse.com passés, leboncoin.fr (DataDome) chargé, BrowserScan
 « Normal », deviceandbrowserinfo.com « You are human! », bot.sannysoft.com sans échec, Fingerprint
-« Not detected », rebrowser-bot-detector entièrement vert, y compris en headless. CreepJS donne 0 %
-« headless » en fenêtré et 33 % en headless. Playwright d'origine est bloqué par Cloudflare et détecté partout ailleurs.
+« Not detected », rebrowser-bot-detector entièrement vert, CreepJS 0 % « headless », en fenêtré
+comme en headless (avant la correction de l'user agent des service workers, CreepJS donnait 33 % en
+headless : sa section « Worker » lit l'user agent d'un service worker). Playwright d'origine est bloqué par Cloudflare et détecté partout ailleurs.
 
 `experiments/fp_bisect.py` lance Chrome à la main (sans automatisation pendant le chargement) avec un
 ensemble de switches choisi, et relève le verdict de Fingerprint : c'est ainsi que `MediaRouter` a été

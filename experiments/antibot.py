@@ -21,11 +21,13 @@ SITES = {
 }
 
 def run(config, out, only):
-    engine, mode = config.split("-")
+    engine, mode = config.split("-")[:2]
     api = __import__(("stealthwright" if engine == "stealth" else "playwright") + ".sync_api", fromlist=["x"])
     kw = {"isolated_context": False} if engine == "stealth" else {}
     with api.sync_playwright() as p:
-        browser = p.chromium.launch(channel="chrome", headless=(mode == "headless"))
+        # stealth-headless-default: no channel (Playwright's own Chromium)
+        launch = {} if config.endswith("-default") else {"channel": "chrome"}
+        browser = p.chromium.launch(headless=(mode == "headless"), **launch)
         context = browser.new_context(no_viewport=True) if mode == "headed" else browser.new_context()
         for name, (url, wait) in SITES.items():
             if only and name not in only:

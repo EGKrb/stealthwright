@@ -159,7 +159,8 @@ def test_headless_user_agent(page, server):
     assert "Headless" not in user_agent and "Chrome/" in user_agent
     page.evaluate("fetch('/pages/hdr')", isolated_context=False)
     assert headers["user-agent"] == user_agent
-    assert page.context.browser.new_browser_cdp_session().send("Browser.getVersion")["userAgent"] != user_agent
+    # launched with --user-agent: the browser itself no longer says HeadlessChrome
+    assert page.context.browser.new_browser_cdp_session().send("Browser.getVersion")["userAgent"] == user_agent
 
 
 @pytest.mark.skipif(not HEADLESS, reason="headless only")
@@ -192,12 +193,14 @@ def test_user_agent_option_still_wins(stealth, server):
 
 
 @pytest.mark.skipif(not HEADLESS, reason="headless only")
-def test_headless_client_hints_in_service_workers(page, server):
-    # Chrome does not apply user agent overrides to the navigator.userAgent of a service worker
-    # (Playwright's user_agent option neither): only its client hints are checked.
+def test_headless_service_workers(page, server):
+    """The user agent of a service worker comes from the browser at its start (the --user-agent
+    switch reaches it, CDP does not), its client hints from the driver."""
     with page.context.expect_event("serviceworker") as worker_info:
         page.goto(f"{server}/pages/sw.html")
     worker = worker_info.value
-    assert worker.evaluate("navigator.userAgentData.brands.length") > 0
+    assert worker.evaluate("navigator.userAgent") == page.evaluate("navigator.userAgent", isolated_context=False)
+    assert "Headless" not in worker.evaluate("navigator.userAgent")
     hints = worker.evaluate("navigator.userAgentData.getHighEntropyValues(['platformVersion', 'fullVersionList'])")
     assert hints["platformVersion"] and hints["fullVersionList"]
+    assert not any("Headless" in b["brand"] for b in hints["brands"])

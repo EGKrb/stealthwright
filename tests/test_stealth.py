@@ -154,3 +154,42 @@ def test_window_size_argument_wins(server):
     with concurrent.futures.ThreadPoolExecutor(1) as executor:
         geometry = executor.submit(run).result()
     assert geometry["outer"] == [1000, 700]
+
+
+def png_size(data):
+    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+
+
+@pytest.mark.skipif(not HEADLESS, reason="headless only")
+def test_screenshots_leave_scrollbars_out(page, server):
+    page.goto(f"{server}/pages/detect.html")
+    page.evaluate("document.body.style.height = '5000px'", isolated_context=False)
+    client = page.evaluate("[document.documentElement.clientWidth, document.documentElement.clientHeight]")
+    assert png_size(page.screenshot()) == tuple(client)
+    assert png_size(page.screenshot(full_page=True))[0] == client[0]
+
+
+@pytest.mark.skipif(not HEADLESS, reason="headless only")
+def test_headless_without_channel_uses_full_chromium(server):
+    """chromium-headless-shell has no window frame: outerHeight == innerHeight."""
+    from stealthwright.sync_api import sync_playwright
+
+    def run():
+        with sync_playwright() as p:
+            if not __import__("os").path.exists(p.chromium.executable_path):
+                return None
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.goto(f"{server}/pages/detect.html")
+            geometry = page.evaluate(GEOMETRY, isolated_context=False)
+            user_agent = page.evaluate("navigator.userAgent", isolated_context=False)
+            browser.close()
+            return geometry, user_agent
+
+    with concurrent.futures.ThreadPoolExecutor(1) as executor:
+        result = executor.submit(run).result()
+    if result is None:
+        pytest.skip("Chromium is not installed")
+    geometry, user_agent = result
+    assert geometry["inner"][1] < geometry["outer"][1]
+    assert "Headless" not in user_agent

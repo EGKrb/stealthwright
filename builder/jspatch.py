@@ -24,6 +24,8 @@ PAGE_DISPATCHER = "packages/playwright-core/src/server/dispatchers/pageDispatche
 CONTEXT_DISPATCHER = "packages/playwright-core/src/server/dispatchers/browserContextDispatcher.ts"
 CR_BROWSER = "packages/playwright-core/src/server/chromium/crBrowser.ts"
 BROWSER_CONTEXT = "packages/playwright-core/src/server/browserContext.ts"
+BROWSER_TYPE = "packages/playwright-core/src/server/browserType.ts"
+SCREENSHOTTER = "packages/playwright-core/src/server/screenshotter.ts"
 BINDINGS_CONTROLLER_SOURCE = "packages/playwright-core/src/generated/bindingsControllerSource.ts"
 
 
@@ -302,15 +304,10 @@ function swUserAgentOverride(options, browser) {
 }
 """
 
-HEADLESS_USER_AGENT = """\
-        browser._isEdge = version3.product.startsWith("Edg/");
-        if (!browser.options.headful && version3.userAgent.includes("HeadlessChrome/") && !process.env.STEALTHWRIGHT_KEEP_HEADLESS_USER_AGENT) {
+HEADLESS_USER_AGENT_BODY = """\
           const swMetadata = await swReadUserAgentMetadata(connection).catch(() => null);
           if (swMetadata) {
-            for (const key of ["brands", "fullVersionList"]) {
-              const seen = /* @__PURE__ */ new Set();
-              swMetadata[key] = (swMetadata[key] || []).map((entry) => entry.brand === "HeadlessChrome" ? { ...entry, brand: "Chromium" } : entry).filter((entry) => !seen.has(entry.brand) && seen.add(entry.brand));
-            }
+            swCleanMetadata(swMetadata);
             browser._swUserAgent = version3.userAgent.replace(/HeadlessChrome\\/(\\d+)[\\d.]*/, "Chrome/$1.0.0.0");
             browser._swUserAgentMetadata = swMetadata;
             browser._userAgent = browser._swUserAgent;
@@ -332,6 +329,18 @@ function swHeadlessScreen(args) {
   return [`--screen-info={0,0 ${width}x${height}${workArea}}`, `--window-position=0,${top}`, `--window-size=${width},${height - top - bottom}`];
 }
 """
+
+# Headless: --headless makes Chrome say HeadlessChrome/ in every user agent, including the one a
+# service worker gets from the browser at its start, out of reach of CDP. The --user-agent switch
+# reaches it, but then Chrome fills only the low entropy client hints. So the real user agent and
+# client hints of each executable are read once, by a short headless run of it with --dump-dom on a
+# probe page, and cached; the browser is then launched with --user-agent, and the driver gives
+# pages and workers the full client hints.
+HEADLESS_IDENTITY_HELPER = 'function swCleanMetadata(metadata) {\n  for (const key of ["brands", "fullVersionList"]) {\n    const seen = /* @__PURE__ */ new Set();\n    metadata[key] = (metadata[key] || []).map((entry) => entry.brand === "HeadlessChrome" ? { ...entry, brand: "Chromium" } : entry).filter((entry) => !seen.has(entry.brand) && seen.add(entry.brand));\n  }\n  return metadata;\n}\nvar SW_PROBE_PAGE = \'<!DOCTYPE html><title>probe</title><body><script>navigator.userAgentData.getHighEntropyValues(["architecture", "bitness", "formFactors", "fullVersionList", "model", "platformVersion", "uaFullVersion", "wow64"]).then((v) => { document.body.textContent = "SWPROBE" + JSON.stringify({ userAgent: navigator.userAgent, metadata: { brands: v.brands, fullVersionList: v.fullVersionList, fullVersion: v.uaFullVersion, platform: v.platform, platformVersion: v.platformVersion, architecture: v.architecture, model: v.model, mobile: v.mobile, bitness: v.bitness, wow64: v.wow64, formFactors: v.formFactors } }) + "SWPROBE"; });</script></body>\';\nfunction swHeadlessIdentity(executable, args, noSandbox) {\n  if (process.env.STEALTHWRIGHT_KEEP_HEADLESS_USER_AGENT || args.some((a) => a.startsWith("--user-agent")))\n    return null;\n  const fs = require("fs"), path = require("path"), os = require("os"), url = require("url"), crypto = require("crypto"), childProcess = require("child_process");\n  let stat;\n  try {\n    stat = fs.statSync(executable);\n  } catch {\n    return null;\n  }\n  const key = crypto.createHash("sha1").update([executable, stat.size, stat.mtimeMs, os.release(), os.arch()].join("|")).digest("hex").slice(0, 20);\n  const cacheFile = path.join(os.tmpdir(), "stealthwright", `identity-${key}.json`);\n  try {\n    const cached = JSON.parse(fs.readFileSync(cacheFile, "utf8"));\n    if (cached.userAgent && cached.metadata)\n      return { ...cached, cacheFile };\n  } catch {\n  }\n  const work = fs.mkdtempSync(path.join(os.tmpdir(), "stealthwright-probe-"));\n  try {\n    const page = path.join(work, "probe.html");\n    fs.writeFileSync(page, SW_PROBE_PAGE);\n    const probeArgs = ["--headless", `--user-data-dir=${path.join(work, "profile")}`, "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-sync", "--virtual-time-budget=5000"];\n    if (noSandbox)\n      probeArgs.push("--no-sandbox");\n    probeArgs.push("--dump-dom", url.pathToFileURL(page).href);\n    const result = childProcess.spawnSync(executable, probeArgs, { encoding: "utf8", timeout: 30000, windowsHide: true, maxBuffer: 1 << 24 });\n    const match = /SWPROBE([\\s\\S]*?)SWPROBE/.exec(result.stdout || "");\n    if (!match)\n      return null;\n    const probe = JSON.parse(match[1].replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, \'"\').replace(/&amp;/g, "&"));\n    const userAgent = probe.userAgent.replace(/HeadlessChrome\\/(\\d+)[\\d.]*/, "Chrome/$1.0.0.0");\n    if (userAgent === probe.userAgent || !probe.metadata?.brands?.length)\n      return null;\n    const identity = { userAgent, metadata: swCleanMetadata(probe.metadata) };\n    try {\n      fs.mkdirSync(path.dirname(cacheFile), { recursive: true });\n      fs.writeFileSync(cacheFile, JSON.stringify(identity));\n    } catch {\n    }\n    return { ...identity, cacheFile };\n  } catch {\n    return null;\n  } finally {\n    try {\n      fs.rmSync(work, { recursive: true, force: true, maxRetries: 3 });\n    } catch {\n    }\n  }\n}\nfunction swIsInstalled(name) {\n  try {\n    const executable = registry.findExecutable(name)?.executablePath();\n    return !!executable && require("fs").existsSync(executable);\n  } catch {\n    return false;\n  }\n}\n'
+
+HEADLESS_PREPARE = '        if (this._name === "chromium" && options.headless && !ignoreAllDefaultArgs) {\n          const swIdentity = swHeadlessIdentity(executable, args, options.chromiumSandbox !== true);\n          if (swIdentity) {\n            options.__swIdentity = swIdentity;\n            browserArguments.unshift(`--user-agent=${swIdentity.userAgent}`);\n          }\n        }\n        return { executable, browserArguments, userDataDir, artifactsDir, tempDirectories };\n'
+
+HEADLESS_CONNECT = '        browser._isEdge = version3.product.startsWith("Edg/");\n        const swIdentity = options.originalLaunchOptions?.__swIdentity;\n        if (swIdentity && version3.userAgent === swIdentity.userAgent) {\n          browser.options.headful = false;\n          browser._swUserAgent = swIdentity.userAgent;\n          browser._swUserAgentMetadata = swIdentity.metadata;\n          if (swIdentity.metadata.fullVersion && swIdentity.metadata.fullVersion !== browser._version && swIdentity.cacheFile)\n            require("fs").rmSync(swIdentity.cacheFile, { force: true });\n        } else if (!browser.options.headful && version3.userAgent.includes("HeadlessChrome/") && !process.env.STEALTHWRIGHT_KEEP_HEADLESS_USER_AGENT) {\n'
 
 HEADLESS_ARGUMENTS = """\
           chromeArguments.push("--headless");
@@ -390,7 +399,25 @@ def driver_patches(binding_name: str, controller_name: str) -> list[Patch]:
     ))
 
     patches += [
-        Patch("headless screen helper", CR_BROWSER, "function shouldProxyLoopback(bypass) {", HEADLESS_SCREEN_HELPER + "function shouldProxyLoopback(bypass) {"),
+        Patch("headless screen helper", CR_BROWSER, "function shouldProxyLoopback(bypass) {",
+              HEADLESS_SCREEN_HELPER + HEADLESS_IDENTITY_HELPER + "function shouldProxyLoopback(bypass) {"),
+        Patch("headless user agent switch", BROWSER_TYPE,
+              "        return { executable, browserArguments, userDataDir, artifactsDir, tempDirectories };\n", HEADLESS_PREPARE),
+        # Headless without a channel: the full Chromium (new headless, with a window frame) rather
+        # than chromium-headless-shell, when it is installed.
+        Patch(
+            "headless full chromium",
+            CHROMIUM,
+            '        return options.headless ? "chromium-headless-shell" : "chromium";\n',
+            '        return options.headless && (process.env.STEALTHWRIGHT_HEADLESS_SHELL || !swIsInstalled("chromium")) ? "chromium-headless-shell" : "chromium";\n',
+        ),
+        # Screenshots without an emulated viewport leave the scrollbars out.
+        Patch(
+            "screenshots without scrollbars",
+            SCREENSHOTTER,
+            "() => ({ width: window.innerWidth, height: window.innerHeight })",
+            "() => window.visualViewport ? { width: Math.floor(window.visualViewport.width), height: Math.floor(window.visualViewport.height) } : { width: window.innerWidth, height: window.innerHeight }",
+        ),
         Patch(
             "headless screen and scrollbars",
             CHROMIUM,
@@ -580,7 +607,7 @@ def driver_patches(binding_name: str, controller_name: str) -> list[Patch]:
 
     # Headless: the user agent says Chrome/, with the client hints of the browser.
     patches += [
-        Patch("headless user agent", CR_BROWSER, '        browser._isEdge = version3.product.startsWith("Edg/");\n', HEADLESS_USER_AGENT),
+        Patch("headless user agent", CR_BROWSER, '        browser._isEdge = version3.product.startsWith("Edg/");\n', HEADLESS_CONNECT + HEADLESS_USER_AGENT_BODY),
         Patch(
             "user agent override (page)",
             CR_PAGE,
