@@ -62,7 +62,7 @@ def _record_hash(data: bytes) -> str:
 
 
 def write_wheel(package_dir: Path, version: str, tag: str, requires: list[str], requires_python: str,
-                licenses: dict[str, bytes], readme: str, out_dir: Path) -> Path:
+                licenses: dict[str, bytes], readme: str, out_dir: Path, extras: list[str] = ()) -> Path:
     name = package_dir.name
     dist_info = f"{name}-{version}.dist-info"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -75,6 +75,7 @@ def write_wheel(package_dir: Path, version: str, tag: str, requires: list[str], 
         "License: Apache-2.0",
         f"Requires-Python: {requires_python}",
         *(f"Requires-Dist: {r}" for r in requires),
+        *(f"Provides-Extra: {e}" for e in extras),
         "Description-Content-Type: text/markdown",
         "",
         readme,

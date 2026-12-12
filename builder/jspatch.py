@@ -297,6 +297,14 @@ async function swReadUserAgentMetadata(connection) {
     browserSession.dispose();
   }
 }
+function swEmulatesIdentity(browser) {
+  return !!(browser._swUserAgent || browser._swHardwareConcurrency);
+}
+function swHardwareConcurrencyOverride(session, browser) {
+  if (browser._swHardwareConcurrency)
+    session.send("Emulation.setHardwareConcurrencyOverride", { hardwareConcurrency: browser._swHardwareConcurrency }).catch(() => {
+    });
+}
 function swUserAgentOverride(options, browser) {
   if (!options.userAgent && browser._swUserAgent)
     return { userAgent: browser._swUserAgent, acceptLanguage: options.locale, userAgentMetadata: browser._swUserAgentMetadata };
@@ -338,9 +346,24 @@ function swHeadlessScreen(args) {
 # pages and workers the full client hints.
 HEADLESS_IDENTITY_HELPER = 'function swCleanMetadata(metadata) {\n  for (const key of ["brands", "fullVersionList"]) {\n    const seen = /* @__PURE__ */ new Set();\n    metadata[key] = (metadata[key] || []).map((entry) => entry.brand === "HeadlessChrome" ? { ...entry, brand: "Chromium" } : entry).filter((entry) => !seen.has(entry.brand) && seen.add(entry.brand));\n  }\n  return metadata;\n}\nvar SW_PROBE_PAGE = \'<!DOCTYPE html><title>probe</title><body><script>navigator.userAgentData.getHighEntropyValues(["architecture", "bitness", "formFactors", "fullVersionList", "model", "platformVersion", "uaFullVersion", "wow64"]).then((v) => { document.body.textContent = "SWPROBE" + JSON.stringify({ userAgent: navigator.userAgent, metadata: { brands: v.brands, fullVersionList: v.fullVersionList, fullVersion: v.uaFullVersion, platform: v.platform, platformVersion: v.platformVersion, architecture: v.architecture, model: v.model, mobile: v.mobile, bitness: v.bitness, wow64: v.wow64, formFactors: v.formFactors } }) + "SWPROBE"; });</script></body>\';\nfunction swHeadlessIdentity(executable, args, noSandbox) {\n  if (process.env.STEALTHWRIGHT_KEEP_HEADLESS_USER_AGENT || args.some((a) => a.startsWith("--user-agent")))\n    return null;\n  const fs = require("fs"), path = require("path"), os = require("os"), url = require("url"), crypto = require("crypto"), childProcess = require("child_process");\n  let stat;\n  try {\n    stat = fs.statSync(executable);\n  } catch {\n    return null;\n  }\n  const key = crypto.createHash("sha1").update([executable, stat.size, stat.mtimeMs, os.release(), os.arch()].join("|")).digest("hex").slice(0, 20);\n  const cacheFile = path.join(os.tmpdir(), "stealthwright", `identity-${key}.json`);\n  try {\n    const cached = JSON.parse(fs.readFileSync(cacheFile, "utf8"));\n    if (cached.userAgent && cached.metadata)\n      return { ...cached, cacheFile };\n  } catch {\n  }\n  const work = fs.mkdtempSync(path.join(os.tmpdir(), "stealthwright-probe-"));\n  try {\n    const page = path.join(work, "probe.html");\n    fs.writeFileSync(page, SW_PROBE_PAGE);\n    const probeArgs = ["--headless", `--user-data-dir=${path.join(work, "profile")}`, "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-sync", "--virtual-time-budget=5000"];\n    if (noSandbox)\n      probeArgs.push("--no-sandbox");\n    probeArgs.push("--dump-dom", url.pathToFileURL(page).href);\n    const result = childProcess.spawnSync(executable, probeArgs, { encoding: "utf8", timeout: 30000, windowsHide: true, maxBuffer: 1 << 24 });\n    const match = /SWPROBE([\\s\\S]*?)SWPROBE/.exec(result.stdout || "");\n    if (!match)\n      return null;\n    const probe = JSON.parse(match[1].replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, \'"\').replace(/&amp;/g, "&"));\n    const userAgent = probe.userAgent.replace(/HeadlessChrome\\/(\\d+)[\\d.]*/, "Chrome/$1.0.0.0");\n    if (userAgent === probe.userAgent || !probe.metadata?.brands?.length)\n      return null;\n    const identity = { userAgent, metadata: swCleanMetadata(probe.metadata) };\n    try {\n      fs.mkdirSync(path.dirname(cacheFile), { recursive: true });\n      fs.writeFileSync(cacheFile, JSON.stringify(identity));\n    } catch {\n    }\n    return { ...identity, cacheFile };\n  } catch {\n    return null;\n  } finally {\n    try {\n      fs.rmSync(work, { recursive: true, force: true, maxRetries: 3 });\n    } catch {\n    }\n  }\n}\nfunction swIsInstalled(name) {\n  try {\n    const executable = registry.findExecutable(name)?.executablePath();\n    return !!executable && require("fs").existsSync(executable);\n  } catch {\n    return false;\n  }\n}\n'
 
-HEADLESS_PREPARE = '        if (this._name === "chromium" && options.headless && !ignoreAllDefaultArgs) {\n          const swIdentity = swHeadlessIdentity(executable, args, options.chromiumSandbox !== true);\n          if (swIdentity) {\n            options.__swIdentity = swIdentity;\n            browserArguments.unshift(`--user-agent=${swIdentity.userAgent}`);\n          }\n        }\n        return { executable, browserArguments, userDataDir, artifactsDir, tempDirectories };\n'
+# stealthwright.fingerprint passes the core count to show as --stealthwright-hardware-concurrency=N:
+# taken out of the arguments before the launch and sent with Emulation.setHardwareConcurrencyOverride
+# to pages, frames, workers and service workers, before their scripts run.
+HARDWARE_CONCURRENCY_PREPARE = """\
+        if (this._name === "chromium") {
+          for (let i = browserArguments.length - 1; i >= 0; i--) {
+            const swMatch = /^--stealthwright-hardware-concurrency=(\\d+)$/.exec(browserArguments[i]);
+            if (!swMatch)
+              continue;
+            options.__swHardwareConcurrency ??= +swMatch[1];
+            browserArguments.splice(i, 1);
+          }
+        }
+"""
 
-HEADLESS_CONNECT = '        browser._isEdge = version3.product.startsWith("Edg/");\n        const swIdentity = options.originalLaunchOptions?.__swIdentity;\n        if (swIdentity && version3.userAgent === swIdentity.userAgent) {\n          browser.options.headful = false;\n          browser._swUserAgent = swIdentity.userAgent;\n          browser._swUserAgentMetadata = swIdentity.metadata;\n          if (swIdentity.metadata.fullVersion && swIdentity.metadata.fullVersion !== browser._version && swIdentity.cacheFile)\n            require("fs").rmSync(swIdentity.cacheFile, { force: true });\n        } else if (!browser.options.headful && version3.userAgent.includes("HeadlessChrome/") && !process.env.STEALTHWRIGHT_KEEP_HEADLESS_USER_AGENT) {\n'
+HEADLESS_PREPARE = HARDWARE_CONCURRENCY_PREPARE + '        if (this._name === "chromium" && options.headless && !ignoreAllDefaultArgs) {\n          const swIdentity = swHeadlessIdentity(executable, args, options.chromiumSandbox !== true);\n          if (swIdentity) {\n            options.__swIdentity = swIdentity;\n            browserArguments.unshift(`--user-agent=${swIdentity.userAgent}`);\n          }\n        }\n        return { executable, browserArguments, userDataDir, artifactsDir, tempDirectories };\n'
+
+HEADLESS_CONNECT = '        browser._isEdge = version3.product.startsWith("Edg/");\n        browser._swHardwareConcurrency = options.originalLaunchOptions?.__swHardwareConcurrency;\n        const swIdentity = options.originalLaunchOptions?.__swIdentity;\n        if (swIdentity && version3.userAgent === swIdentity.userAgent) {\n          browser.options.headful = false;\n          browser._swUserAgent = swIdentity.userAgent;\n          browser._swUserAgentMetadata = swIdentity.metadata;\n          if (swIdentity.metadata.fullVersion && swIdentity.metadata.fullVersion !== browser._version && swIdentity.cacheFile)\n            require("fs").rmSync(swIdentity.cacheFile, { force: true });\n        } else if (!browser.options.headful && version3.userAgent.includes("HeadlessChrome/") && !process.env.STEALTHWRIGHT_KEEP_HEADLESS_USER_AGENT) {\n'
 
 HEADLESS_ARGUMENTS = """\
           chromeArguments.push("--headless");
@@ -630,25 +653,27 @@ def driver_patches(binding_name: str, controller_name: str) -> list[Patch]:
             CR_PAGE,
             '        await session.send("Emulation.setUserAgentOverride", {\n          userAgent: options.userAgent || "",\n'
             "          acceptLanguage: options.locale,\n          userAgentMetadata: calculateUserAgentMetadata(options)\n        });",
+            '        swHardwareConcurrencyOverride(session, this._crPage._browserContext._browser);\n'
             '        await session.send("Emulation.setUserAgentOverride", swUserAgentOverride(options, this._crPage._browserContext._browser));',
         ),
         Patch(
             "user agent override on new pages",
             CR_PAGE,
             "          if (options.userAgent || options.locale)\n            promises2.push(this._updateUserAgent());",
-            "          if (options.userAgent || options.locale || this._crPage._browserContext._browser._swUserAgent)\n            promises2.push(this._updateUserAgent());",
+            "          if (options.userAgent || options.locale || swEmulatesIdentity(this._crPage._browserContext._browser))\n            promises2.push(this._updateUserAgent());",
         ),
         Patch(
             "user agent override on workers",
             CR_PAGE,
             "        if (options.userAgent || options.locale)\n          this._updateUserAgent(session)",
-            "        if (options.userAgent || options.locale || this._crPage._browserContext._browser._swUserAgent)\n          this._updateUserAgent(session)",
+            "        if (options.userAgent || options.locale || swEmulatesIdentity(this._crPage._browserContext._browser))\n          this._updateUserAgent(session)",
         ),
         Patch(
             "user agent override (service worker)",
             CR_SERVICE_WORKER,
             '        await this._session.send("Emulation.setUserAgentOverride", {\n          userAgent: options.userAgent || "",\n'
             "          acceptLanguage: options.locale,\n          userAgentMetadata: calculateUserAgentMetadata(options)\n        }).catch(() => {",
+            '        swHardwareConcurrencyOverride(this._session, this.browserContext._browser);\n'
             '        await this._session.send("Emulation.setUserAgentOverride", swUserAgentOverride(options, this.browserContext._browser)).catch(() => {',
         ),
         Patch(
@@ -656,7 +681,7 @@ def driver_patches(binding_name: str, controller_name: str) -> list[Patch]:
             CR_SERVICE_WORKER,
             '        session.on("Inspector.targetCrashed", () => this.destroyExecutionContext("Service worker restarted"));\n',
             '        session.on("Inspector.targetCrashed", () => this.destroyExecutionContext("Service worker restarted"));\n'
-            "        if (this.browserContext._browser._swUserAgent && !(this._networkManager && this._isNetworkInspectionEnabled()))\n"
+            "        if (swEmulatesIdentity(this.browserContext._browser) && !(this._networkManager && this._isNetworkInspectionEnabled()))\n"
             "          void this.updateUserAgent();\n",
         ),
     ]

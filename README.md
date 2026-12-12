@@ -26,6 +26,7 @@ python -m builder                                    # dernier Playwright, plate
 python -m builder --playwright 1.66.0 --platform manylinux1_x86_64
 python -m builder --wheel playwright-1.66.0-py3-none-win_amd64.whl
 pip install dist/stealthwright-1.66.0-py3-none-win_amd64.whl
+pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[fingerprint]"  # avec stealthwright.fingerprint
 stealthwright install chrome                          # ou: chromium
 ```
 
@@ -79,6 +80,42 @@ p.chromium.launch_persistent_context(
 Le headless (`headless=True`, de préférence avec `channel="chrome"`) passe aussi les tests ci-dessous,
 mais le mode fenêtré reste plus proche d'un vrai utilisateur (rendu GPU, polices, taille d'écran).
 
+## Empreintes réalistes (browserforge)
+
+`stealthwright.fingerprint` tire une empreinte avec le générateur de
+[browserforge](https://github.com/daijro/browserforge) (réseau bayésien appris sur de vraies visites,
+données du paquet `apify_fingerprint_datapoints`, installé par l'extra `fingerprint`). L'empreinte est
+toujours celle d'un Chrome de bureau sur le système de la machine. Elle n'est appliquée que par
+les switches de Chrome et par CDP, sans aucun script dans la page : les injecteurs de browserforge,
+qui réécrivent `navigator`, `screen` ou WebGL par des `Proxy`, ne sont pas repris.
+
+```py
+from stealthwright import fingerprint
+from stealthwright.sync_api import sync_playwright
+
+fp = fingerprint.generate()            # langues de la machine ; locale="de-DE" pour d'autres
+with sync_playwright() as p:
+    browser = p.chromium.launch(**fingerprint.launch_options(fp, headless=True, channel="chrome"))
+    page = browser.new_page()
+```
+
+| Appliqué | Comment |
+| --- | --- |
+| Écran, zone de travail, rapport de pixels, fenêtre (headless seulement) | `--screen-info` (taille en pixels physiques, `devicePixelRatio`, barre des tâches de l'empreinte), `--window-position` et `--window-size` (taille extérieure de la fenêtre de l'empreinte). Pages et captures suivent. En fenêtré, l'écran et la fenêtre réels restent. |
+| Langues | `--lang` et `--accept-lang` : `navigator.language(s)`, `Intl`, en-tête `Accept-Language`, aussi dans les workers. Par défaut celles de la machine, qui vont avec son fuseau horaire et le plus souvent avec son IP. Une locale seule est complétée comme le fait Chrome (`de-DE` → `de-DE, de, en-US, en`). |
+| Nombre de cœurs | `navigator.hardwareConcurrency` par `Emulation.setHardwareConcurrencyOverride`, envoyé avant le premier script des pages, iframes, popups, workers dédiés et service workers. `launch_options` le passe au driver par `--stealthwright-hardware-concurrency=N`, retiré de la ligne de commande avant le lancement. |
+
+Restent ceux du vrai navigateur et de la vraie machine : l'user agent et ses Client Hints (une
+autre version de Chrome se trahit), le GPU (WebGL), `deviceMemory`, les polices, les codecs, le fuseau
+horaire. Les changer demanderait des surcharges JavaScript, que les détecteurs repèrent plus
+sûrement qu'une configuration courante.
+
+`launch_options(fp, headless=..., args=[...], **options)` renvoie les options de `launch()` ou de
+`launch_persistent_context()` ; les `args` passés viennent après ceux de l'empreinte et l'emportent.
+`launch_args(fp, headless=...)` ne renvoie que les arguments. `fp.dumps()` et `fingerprint.loads()`
+gardent une empreinte, pour la remontrer avec le même profil. `Screen(min_width=..., max_width=...)`
+borne l'écran tiré : `fingerprint.generate(screen=fingerprint.Screen(min_width=1920))`.
+
 ## Console, erreurs de page et fonctions exposées
 
 `page.on("console")`, `context.on("console")`, `page.on("pageerror")` et `context.on("weberror")`
@@ -121,6 +158,8 @@ promesse renvoyée se résout normalement.
   iframe d'un autre site ne partage pas le stockage qu'elle aurait en page principale.
 - Media Router actif : une page qui utilise Cast ou la Presentation API peut déclencher la recherche
   d'appareils sur le réseau local, comme dans un Chrome normal.
+- `stealthwright.fingerprint` ne change pas l'écran d'un navigateur fenêtré, ni le nombre de cœurs
+  vu par un shared worker (Playwright ne s'y attache pas).
 - Seul Chromium est patché ; Firefox et WebKit restent ceux de Playwright.
 - L'émulation du focus (`Emulation.setFocusEmulationEnabled`) est conservée.
 
@@ -128,7 +167,7 @@ promesse renvoyée se résout normalement.
 
 ```sh
 uv venv .venv-test
-uv pip install --python .venv-test pytest pytest-timeout playwright==1.66.0 dist/stealthwright-*.whl
+uv pip install --python .venv-test pytest pytest-timeout playwright==1.66.0 apify_fingerprint_datapoints dist/stealthwright-*.whl
 .venv-test/Scripts/python -m pytest          # STEALTHWRIGHT_TEST_HEADED=1 pour voir le navigateur
 ```
 
@@ -150,6 +189,14 @@ headless : défis Cloudflare de scrapingcourse.com passés, leboncoin.fr (DataDo
 « Not detected », rebrowser-bot-detector entièrement vert, CreepJS 0 % « headless », en fenêtré
 comme en headless (avant la correction de l'user agent des service workers, CreepJS donnait 33 % en
 headless : sa section « Worker » lit l'user agent d'un service worker). Playwright d'origine est bloqué par Cloudflare et détecté partout ailleurs.
+Mêmes résultats avec une empreinte browserforge appliquée par `stealthwright.fingerprint` (configs
+`stealth-headless-fp` et `stealth-headed-fp`), sans incohérence relevée par CreepJS entre la page et
+ses workers.
+
+`tests/test_fingerprint.py` vérifie l'empreinte appliquée : écran, rapport de pixels et fenêtre en
+headless, langues, `Accept-Language` et cœurs dans les pages, iframes, popups, workers et service
+workers dès leur premier script, contexte persistant, et l'absence du switch interne sur la ligne de
+commande.
 
 `experiments/fp_bisect.py` lance Chrome à la main (sans automatisation pendant le chargement) avec un
 ensemble de switches choisi, et relève le verdict de Fingerprint : c'est ainsi que `MediaRouter` a été
@@ -170,3 +217,5 @@ service workers, contexte persistant et API asynchrone.
 
 Le constructeur est sous Apache-2.0. La roue produite contient Playwright (Apache-2.0, Microsoft),
 modifié par les patchs décrits ci-dessus ; ses fichiers de licence sont recopiés dans la roue.
+Elle contient aussi le générateur d'empreintes de browserforge (Apache-2.0, daijro), copié sans
+modification dans `vendor/browserforge` (voir `VENDORED.md`) ; sa licence est recopiée dans la roue.

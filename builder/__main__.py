@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import email
 import json
+import re
 import shutil
 import tempfile
 import zipfile
@@ -21,6 +22,31 @@ from .pypatch import PACKAGE, patch_client
 from .wheel import current_platform_tag, download_playwright_wheel, latest_playwright_version, wheel_tags, write_wheel
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# stealthwright.fingerprint and the browserforge generator it draws from, with its data package.
+FINGERPRINT_REQUIRES = [
+    'apify_fingerprint_datapoints; extra == "fingerprint"',
+]
+
+
+def add_fingerprint(package: Path) -> dict[str, bytes]:
+    """Copies the addons and the vendored browserforge generator into the package; returns its license."""
+    for addon in sorted((ROOT / "addons").glob("*.py")):
+        shutil.copyfile(addon, package / addon.name)
+    vendor = ROOT / "vendor" / "browserforge"
+    target = package / "_browserforge"
+    for source in sorted(vendor.rglob("*.py")):
+        destination = target / source.relative_to(vendor)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        text = source.read_text(encoding="utf-8")
+        text = re.sub(r"^(\s*from\s+)browserforge\.", rf"\g<1>{package.name}._browserforge.", text, flags=re.M)
+        if re.search(r"^\s*(from|import)\s+browserforge\b", text, flags=re.M):
+            raise RuntimeError(f"browserforge import left in {source}")
+        destination.write_text(text, encoding="utf-8")
+    (target / "__init__.py").write_text('"""browserforge\'s fingerprint generator (Apache-2.0), vendored: see LICENSE."""\n', encoding="utf-8")
+    license_text = (vendor / "LICENSE").read_bytes()
+    (target / "LICENSE").write_bytes(license_text)
+    return {"browserforge/LICENSE": license_text}
 
 
 def build(source_wheel: Path, out_dir: Path) -> Path:
@@ -39,6 +65,7 @@ def build(source_wheel: Path, out_dir: Path) -> Path:
         bundle_path.write_text(bundle, encoding="utf-8")
 
         package = patch_client(work_dir)
+        licenses.update(add_fingerprint(package))
         (package / "_stealthwright.json").write_text(json.dumps({
             "builder": __version__,
             "playwright": version,
@@ -50,7 +77,8 @@ def build(source_wheel: Path, out_dir: Path) -> Path:
         readme = (ROOT / "README.md").read_text(encoding="utf-8") if (ROOT / "README.md").exists() else ""
         wheel = write_wheel(
             package, version, tag,
-            requires=metadata.get_all("Requires-Dist") or [],
+            requires=[*(metadata.get_all("Requires-Dist") or []), *FINGERPRINT_REQUIRES],
+            extras=["fingerprint"],
             requires_python=metadata.get("Requires-Python", ">=3.9"),
             licenses=licenses, readme=readme, out_dir=out_dir,
         )

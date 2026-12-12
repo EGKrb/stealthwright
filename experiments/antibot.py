@@ -26,8 +26,16 @@ def run(config, out, only):
     kw = {"isolated_context": False} if engine == "stealth" else {}
     with api.sync_playwright() as p:
         # stealth-headless-default: no channel (Playwright's own Chromium)
-        launch = {} if config.endswith("-default") else {"channel": "chrome"}
-        browser = p.chromium.launch(headless=(mode == "headless"), **launch)
+        launch = {} if "-default" in config else {"channel": "chrome"}
+        launch["headless"] = mode == "headless"
+        # stealth-headless-fp: a browserforge fingerprint applied by stealthwright.fingerprint
+        if "-fp" in config:
+            from stealthwright import fingerprint
+            fp = fingerprint.generate()
+            (out / f"{config}-fingerprint.json").write_text(fp.dumps(), encoding="utf-8")
+            launch = fingerprint.launch_options(fp, **launch)
+            print(config, "args", launch["args"], flush=True)
+        browser = p.chromium.launch(**launch)
         context = browser.new_context(no_viewport=True) if mode == "headed" else browser.new_context()
         for name, (url, wait) in SITES.items():
             if only and name not in only:
