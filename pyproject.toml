@@ -21,3 +21,7 @@ version = { attr = "builder.__version__" }
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 timeout = 60
+filterwarnings = [
+    "ignore:Extra fingerprints were altered after impersonated version was set",
+    "ignore:\\s*Proactor event loop does not implement add_reader",
+]

@@ -27,6 +27,7 @@ python -m builder --playwright 1.66.0 --platform manylinux1_x86_64
 python -m builder --wheel playwright-1.66.0-py3-none-win_amd64.whl
 pip install dist/stealthwright-1.66.0-py3-none-win_amd64.whl
 pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[fingerprint]"  # avec stealthwright.fingerprint
+pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[http]"         # avec stealthwright.http (curl_cffi)
 stealthwright install chrome                          # ou: chromium
 ```
 
@@ -134,6 +135,45 @@ renvoie que les arguments. `fp.dumps()` et `fingerprint.loads()` gardent une emp
 remontrer avec le même profil. `fingerprint.machine()` donne le relevé de la sonde
 (`machine(refresh=True)` le refait).
 
+## Requêtes HTTP du navigateur (curl_cffi)
+
+`stealthwright.http` envoie des requêtes HTTP qu'un site ne distingue pas de celles du navigateur. Il
+s'appuie sur [curl_cffi](https://github.com/lexiforest/curl_cffi) (MIT, lexiforest), une interface Python à
+curl-impersonate, qui donne aux requêtes l'empreinte TLS et HTTP/2 d'un vrai Chrome. curl_cffi est une
+dépendance (extra `http`, depuis PyPI), et non une copie : sa bibliothèque native est compilée pour
+chaque plateforme. Usage typique : passer un défi Cloudflare dans le navigateur, puis interroger une API
+du site à la vitesse de requêtes HTTP, avec la même identité et le même `cf_clearance`.
+
+```py
+from stealthwright.http import Session
+
+page.goto("https://site.example/")                     # le navigateur passe le défi
+with Session(context) as http:                         # proxy=... : le même que le navigateur
+    page_html = http.get("https://site.example/liste").text                  # comme un lien tapé
+    items = http.get("https://site.example/api/items", mode="fetch",
+                     referer="https://site.example/liste").json()            # comme un fetch()
+    http.post("https://site.example/api/vote", json={"id": 3}, referer="https://site.example/liste")
+```
+
+| Élément | Comme le navigateur |
+| --- | --- |
+| TLS et HTTP/2 | La cible curl_cffi la plus récente qui ne dépasse pas la version de Chrome (`chrome154` pour Chrome 158). Mesuré sur tls.peet.ws : même JA4, même empreinte HTTP/2 (akamai) que Chrome 158. Le JA3 change à chaque connexion, chez Chrome comme chez curl. |
+| En-têtes | User agent, Client Hints, `Accept` et `Accept-Language`, lus une fois dans le contexte (une page ouverte puis fermée sur une adresse servie par le navigateur lui-même) ou repris d'une empreinte `stealthwright.fingerprint` (`Session(fingerprint=fp)`). |
+| Ordre et valeurs des en-têtes | Ceux de Chrome, relevés sur ses trames HTTP/2, pour une navigation (lien, URL tapée, formulaire) et pour un `fetch()`. `Sec-Fetch-Site`, `Sec-Fetch-Mode`, `Sec-Fetch-Dest`, `Sec-Fetch-User`, `Referer` (strict-origin-when-cross-origin), `Origin`, `Priority` et `Content-Type` sont calculés comme Chrome les donne. curl-impersonate imposerait son propre ordre (cookie après `priority`, `cache-control: max-age=0` ajouté) : l'ordre de Chrome lui est passé à chaque requête. En `http://`, c'est HTTP/1.1 comme Chrome (`Connection: keep-alive`, sans `Priority`, sans proposition `h2c`). |
+| Cookies | Ceux du contexte, dans les deux sens. Un cookie du navigateur part avec les requêtes, un `Set-Cookie` reçu (ou une suppression) arrive dans le navigateur. Sans contexte, ils restent dans `session.cookies`. |
+| Redirections | Suivies une à une comme Chrome : 303 (et 301/302 après un POST) en GET, 307/308 gardent méthode et corps, cookies relus à chaque étape, au plus 20. `response.history` les garde. |
+
+`mode` vaut `"navigate"` par défaut pour GET, `"fetch"` pour les autres méthodes. `referer` est la page
+d'où part la requête (`None` : une URL tapée). Les en-têtes passés dans `headers=` remplacent ceux de
+même nom, et les autres se placent où Chrome met ceux d'une page. Les autres options vont à la
+`Session` de curl_cffi (`timeout`, `verify`...), dont l'objet est accessible dans `session.curl`. Pour
+l'API asynchrone : `async with await AsyncSession.create(context) as http`.
+
+Mesuré sur la page de défi Cloudflare de scrapingcourse.com (`experiments/http_clearance.py`) :
+curl_cffi seul reçoit le défi (403). Une fois le défi passé par le navigateur, la `Session` du contexte
+obtient la page (200), en navigation comme en `fetch`. La même `Session` sans les cookies reçoit de
+nouveau le défi.
+
 ## Console, erreurs de page et fonctions exposées
 
 `page.on("console")`, `context.on("console")`, `page.on("pageerror")` et `context.on("weberror")`
@@ -179,6 +219,11 @@ promesse renvoyée se résout normalement.
 - `stealthwright.fingerprint` relève l'écran réel d'un navigateur fenêtré sous Windows seulement ;
   ailleurs, l'empreinte d'un navigateur fenêtré garde l'écran tiré, mais la fenêtre ne dépasse
   jamais sa zone de travail.
+- `stealthwright.http` ne rejoue pas HTTP/3 (Chrome peut basculer sur QUIC pour un site qui
+  l'annonce), et une session ne partage pas le cache ni les connexions du navigateur. En HTTPS
+  vers un serveur sans HTTP/2, les requêtes gardent l'en-tête `Priority`, que Chrome n'envoie
+  qu'en HTTP/2 et HTTP/3. Avec l'API asynchrone sous Windows, curl_cffi fait tourner ses sockets
+  dans un thread (Playwright a besoin de la boucle Proactor).
 - Seul Chromium est patché ; Firefox et WebKit restent ceux de Playwright.
 - L'émulation du focus (`Emulation.setFocusEmulationEnabled`) est conservée.
 
@@ -186,7 +231,7 @@ promesse renvoyée se résout normalement.
 
 ```sh
 uv venv .venv-test
-uv pip install --python .venv-test pytest pytest-timeout playwright==1.66.0 apify_fingerprint_datapoints dist/stealthwright-*.whl
+uv pip install --python .venv-test pytest pytest-timeout playwright==1.66.0 apify_fingerprint_datapoints curl_cffi dist/stealthwright-*.whl
 .venv-test/Scripts/python -m pytest          # STEALTHWRIGHT_TEST_HEADED=1 pour voir le navigateur
 ```
 
@@ -220,6 +265,14 @@ workers et shared workers dès leur premier script, `timezone_id` du contexte pr
 persistant, et l'absence des switches internes sur la ligne de commande.
 `STEALTHWRIGHT_TEST_NETWORK=1` ajoute une vraie recherche de l'IP.
 
+`tests/test_http.py` vérifie, sur un serveur local, les en-têtes d'une `Session` : les mêmes que
+ceux du navigateur, dans l'ordre de Chrome (navigation, `fetch` POST, en-têtes ajoutés), en HTTP/1.1
+sans proposition `h2c`. Il vérifie aussi le `Content-Type` des corps, les cookies partagés avec le
+contexte dans les deux sens (ajout et suppression), les redirections (303 en GET, 307 qui garde le
+corps, cookie posé en cours de route), une session sans contexte, une empreinte, et l'API asynchrone.
+`STEALTHWRIGHT_TEST_NETWORK=1` compare en plus, sur tls.peet.ws, le JA4, l'empreinte HTTP/2 et les
+en-têtes avec ceux du navigateur.
+
 `experiments/fp_bisect.py` lance Chrome à la main (sans automatisation pendant le chargement) avec un
 ensemble de switches choisi, et relève le verdict de Fingerprint : c'est ainsi que `MediaRouter` a été
 isolé.
@@ -239,5 +292,6 @@ service workers, contexte persistant et API asynchrone.
 
 Le constructeur est sous Apache-2.0. La roue produite contient Playwright (Apache-2.0, Microsoft),
 modifié par les patchs décrits ci-dessus ; ses fichiers de licence sont recopiés dans la roue.
-Elle contient aussi le générateur d'empreintes de browserforge (Apache-2.0, daijro), copié sans
+`stealthwright.http` dépend de curl_cffi (MIT, lexiforest), installé par l'extra `http` et non
+recopié. La roue contient aussi le générateur d'empreintes de browserforge (Apache-2.0, daijro), copié sans
 modification dans `vendor/browserforge` (voir `VENDORED.md`) ; sa licence est recopiée dans la roue.

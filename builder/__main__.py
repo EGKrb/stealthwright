@@ -27,6 +27,8 @@ ROOT = Path(__file__).resolve().parent.parent
 FINGERPRINT_REQUIRES = [
     'apify_fingerprint_datapoints; extra == "fingerprint"',
 ]
+# stealthwright.http: requests with the browser's TLS fingerprint, headers and cookies.
+HTTP_REQUIRES = ['curl_cffi>=0.17; extra == "http"']
 
 
 def add_fingerprint(package: Path) -> dict[str, bytes]:
@@ -77,8 +79,8 @@ def build(source_wheel: Path, out_dir: Path) -> Path:
         readme = (ROOT / "README.md").read_text(encoding="utf-8") if (ROOT / "README.md").exists() else ""
         wheel = write_wheel(
             package, version, tag,
-            requires=[*(metadata.get_all("Requires-Dist") or []), *FINGERPRINT_REQUIRES],
-            extras=["fingerprint"],
+            requires=[*(metadata.get_all("Requires-Dist") or []), *FINGERPRINT_REQUIRES, *HTTP_REQUIRES],
+            extras=["fingerprint", "http"],
             requires_python=metadata.get("Requires-Python", ">=3.9"),
             licenses=licenses, readme=readme, out_dir=out_dir,
         )
