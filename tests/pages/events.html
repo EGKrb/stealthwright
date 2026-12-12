@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>events</title>
+<script>
+  // Calls an exposed function while the document is still being parsed.
+  window.earlyResult = typeof window.early === "function" ? window.early(20, 22) : Promise.resolve("missing");
+</script>
+</head>
+<body>
+<button id="log" onclick="console.log('clicked', 42)">log</button>
+<button id="warn" onclick="console.warn('careful')">warn</button>
+<button id="throw" onclick="setTimeout(() => { throw new TypeError('boom from the page'); })">throw</button>
+<button id="reject" onclick="Promise.reject(new Error('rejected in the page'))">reject</button>
+<button id="caught" onclick="try { throw new Error('caught'); } catch (e) {}">caught</button>
+<button id="worker" onclick="new Worker('/pages/events-worker.js')">worker</button>
+<script>console.log("parsed", document.title);</script>
+</body>
+</html>

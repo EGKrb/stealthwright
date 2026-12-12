@@ -110,6 +110,30 @@ def patch_isolated_context(package: Path) -> None:
                 params.values.append(ast.Constant("boolean?"))
 
 
+def patch_page_error_subscription(package: Path) -> None:
+    """page.on("pageerror") and context.on("weberror") tell the driver, which only then catches page errors."""
+    for module, owner, event in (("page.py", "Page", "PageError"), ("browser_context.py", "BrowserContext", "WebError")):
+        with Tree(package / "_impl" / module) as tree:
+            calls = [n for n in ast.walk(find(tree, owner)) if isinstance(n, ast.Call)
+                     and isinstance(n.func, ast.Attribute) and n.func.attr == "_set_event_to_subscription_mapping"]
+            if len(calls) != 1:
+                raise ClientPatchError(f"{owner}: {len(calls)} subscription mappings")
+            mapping = calls[0].args[0]
+            mapping.keys.append(ast.parse(f"Events.{owner}.{event}", mode="eval").body)
+            mapping.values.append(ast.Constant("pageError"))
+    with Tree(package / "_impl" / "protocol" / "validator.py") as tree:
+        schemes = {"scheme['PageUpdateSubscriptionParams']", "scheme['BrowserContextUpdateSubscriptionParams']"}
+        patched = 0
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) in schemes:
+                fields = node.value.args[0]
+                event = dict(zip((k.value for k in fields.keys), fields.values))["event"]
+                event.args[0].elts.append(ast.Constant("pageError"))
+                patched += 1
+        if patched != len(schemes):
+            raise ClientPatchError(f"validator: {patched} of {len(schemes)} subscription schemes patched")
+
+
 def patch_source_url(package: Path) -> None:
     """Init scripts read from a file keep no sourceURL comment, which their stack traces would show."""
     with Tree(package / "_impl" / "client_helper.py") as tree:
@@ -152,5 +176,6 @@ def rename_package(root: Path) -> Path:
 def patch_client(root: Path) -> Path:
     package = rename_package(root)
     patch_isolated_context(package)
+    patch_page_error_subscription(package)
     patch_source_url(package)
     return package

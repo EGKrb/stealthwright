@@ -71,3 +71,39 @@ def test_runtime_domain_not_visible_in_workers(page, server):
 def test_build_info():
     info = json.loads(resources.files("stealthwright").joinpath("_stealthwright.json").read_text())
     assert "page Runtime.enable" in info["driver_patches"]
+
+
+def test_no_binding_global(page, server):
+    """Runtime.addBinding leaves a native function without a name on the global object."""
+    page.expose_function("add", lambda a, b: a + b)
+    page.goto(f"{server}/pages/detect.html")
+    found = page.evaluate("""() => Object.getOwnPropertyNames(window).filter((name) => {
+        const descriptor = Object.getOwnPropertyDescriptor(window, name);
+        const value = descriptor && descriptor.value;
+        return typeof value === "function" && value.name === "" && /\\[native code\\]/.test(Function.prototype.toString.call(value));
+    })""", isolated_context=False)
+    assert found == []
+    assert page.evaluate("window.add(2, 3)", isolated_context=False) == 5
+
+
+def test_ipc_flooding_protection(page, server):
+    page.goto(f"{server}/pages/detect.html")
+    applied = page.evaluate("""() => {
+        let applied = 0;
+        for (let i = 0; i < 300; i++) {
+            try { history.replaceState({ i }, "", location.href); if (history.state && history.state.i === i) applied++; } catch (e) {}
+        }
+        return applied;
+    }""", isolated_context=False)
+    assert applied <= 200
+
+
+def test_chrome_features_kept(page):
+    """Playwright turns off MediaRouter (Fingerprint then reports chromium_automation) and
+    ThirdPartyStoragePartitioning (an iframe nested in another site reads first-party storage)."""
+    page.goto("chrome://version")
+    command_line = page.inner_text("#command_line")
+    disabled = next((a.split("=", 1)[1].split(",") for a in command_line.split() if a.startswith("--disable-features=")), [])
+    assert "MediaRouter" not in disabled
+    assert "ThirdPartyStoragePartitioning" not in disabled
+    assert "--disable-ipc-flooding-protection" not in command_line

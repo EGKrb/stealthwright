@@ -20,6 +20,10 @@ CHROMIUM = "packages/playwright-core/src/server/chromium/chromium.ts"
 CHROMIUM_SWITCHES = "packages/playwright-core/src/server/chromium/chromiumSwitches.ts"
 VALIDATOR = "packages/protocol/src/validator.ts"
 FRAME_DISPATCHER = "packages/playwright-core/src/server/dispatchers/frameDispatcher.ts"
+PAGE_DISPATCHER = "packages/playwright-core/src/server/dispatchers/pageDispatcher.ts"
+CONTEXT_DISPATCHER = "packages/playwright-core/src/server/dispatchers/browserContextDispatcher.ts"
+CR_BROWSER = "packages/playwright-core/src/server/chromium/crBrowser.ts"
+BINDINGS_CONTROLLER_SOURCE = "packages/playwright-core/src/generated/bindingsControllerSource.ts"
 
 
 class PatchError(RuntimeError):
@@ -131,13 +135,186 @@ CREATE_CONTEXTS_METHOD = """\
         const mainContextId = parseInt(mainObjectId.split(".")[1], 10);
         if (!Number.isFinite(mainContextId))
           return;
-        if (this._crPage._browserContext.needsPlaywrightBinding())
-          await this._client.send("Runtime.addBinding", { name: PageBinding.kBindingName, executionContextId: mainContextId }).catch(() => {
-          });
-        if (isStale())
-          return;
         this._onExecutionContextCreated({ id: mainContextId, name: "", auxData: { frameId, isDefault: true } });
+        if (this._crPage._browserContext.needsPlaywrightBinding())
+          await this._swAddBinding(mainContextId);
       }
+      async _swAddBinding(executionContextId) {
+        await Promise.all([
+          this._client.send("Runtime.addBinding", { name: PageBinding.kBindingName, executionContextId }).catch(() => {
+          }),
+          this._client.send("Runtime.evaluate", { expression: `globalThis[${JSON.stringify(kBindingsControllerProperty)}]?.swFlushPending?.()`, contextId: executionContextId }).catch(() => {
+          })
+        ]);
+      }
+      async _swUpdateEventDomains() {
+        if (!this._swEventDomains) {
+          this._swEventDomains = new SwEventDomains(
+            this._client,
+            (message) => this._page.addConsoleMessage(null, message.type, [], message.location, message.text, Date.now()),
+            (pageError) => this._page.addPageError(pageError.error, pageError.location)
+          );
+        }
+        const wantsConsole = swWantsEvent(this._page, "console");
+        const wantsPageErrors = swWantsEvent(this._page, "pageError");
+        for (const session of this._swWorkerEventDomains?.keys() || []) {
+          if (session._closed)
+            this._swWorkerEventDomains.delete(session);
+        }
+        const domains = [this._swEventDomains, ...(this._swWorkerEventDomains?.values() || [])];
+        await Promise.all(domains.map((d) => d.update(wantsConsole, wantsPageErrors)));
+      }
+"""
+
+# Console messages and page errors, without the Runtime domain. Both cost the page time it can
+# measure (Console: every console call is sent to the driver; Debugger pausing on uncaught
+# exceptions: every throw predicts whether it is caught), so each one is switched on only while a
+# client listens to the event.
+EVENT_DOMAINS_HELPER = """\
+function swSetEventInterest(context, event, key, page, enabled) {
+  if (event !== "console" && event !== "pageError")
+    return Promise.resolve();
+  if (!context._swInterest)
+    context._swInterest = { console: /* @__PURE__ */ new Map(), pageError: /* @__PURE__ */ new Map() };
+  if (enabled)
+    context._swInterest[event].set(key, page);
+  else
+    context._swInterest[event].delete(key);
+  return Promise.all(context.pages().map((p) => p.delegate._swUpdateEventDomains?.().catch(() => {
+  })));
+}
+function swWantsEvent(page, event) {
+  const interest = page.browserContext._swInterest?.[event];
+  if (!interest)
+    return false;
+  for (const scope of interest.values()) {
+    if (!scope || scope === page)
+      return true;
+  }
+  return false;
+}
+var swConsoleTypes = { log: "log", info: "info", warning: "warning", error: "error", debug: "debug" };
+var SwEventDomains = class {
+  constructor(session, onConsole, onPageError) {
+    this._session = session;
+    this._console = false;
+    this._consoleReady = false;
+    this._pageErrors = false;
+    session.on("Console.messageAdded", (event) => {
+      if (!this._consoleReady)
+        return;
+      const m = event.message;
+      onConsole({
+        type: swConsoleTypes[m.level] || "log",
+        text: m.text,
+        location: { url: m.url || "", lineNumber: Math.max((m.line || 1) - 1, 0), columnNumber: Math.max((m.column || 1) - 1, 0) }
+      });
+    });
+    session.on("Debugger.paused", (event) => {
+      session.send("Debugger.resume").catch(() => {
+      });
+      if (!this._pageErrors || event.reason !== "exception" && event.reason !== "promiseRejection" || !event.data)
+        return;
+      const frame = event.callFrames?.[0];
+      onPageError({
+        error: exceptionToError({ exception: event.data }),
+        location: frame ? { url: frame.url || "", lineNumber: frame.location.lineNumber, columnNumber: frame.location.columnNumber } : { url: "", lineNumber: 0, columnNumber: 0 }
+      });
+    });
+  }
+  async update(wantsConsole, wantsPageErrors) {
+    const promises = [];
+    if (wantsConsole !== this._console) {
+      this._console = wantsConsole;
+      this._consoleReady = false;
+      if (wantsConsole) {
+        // Console.enable replays the messages already stored: they arrive before its response.
+        promises.push(this._session.send("Console.enable").then(() => {
+          this._consoleReady = this._console;
+        }, () => {
+        }));
+      } else {
+        promises.push(this._session.send("Console.disable").catch(() => {
+        }));
+      }
+    }
+    if (wantsPageErrors !== this._pageErrors) {
+      this._pageErrors = wantsPageErrors;
+      if (wantsPageErrors) {
+        promises.push(this._session.send("Debugger.enable").catch(() => {
+        }));
+        promises.push(this._session.send("Debugger.setBreakpointsActive", { active: false }).catch(() => {
+        }));
+        promises.push(this._session.send("Debugger.setPauseOnExceptions", { state: "uncaught" }).catch(() => {
+        }));
+      } else {
+        promises.push(this._session.send("Debugger.disable").catch(() => {
+        }));
+      }
+    }
+    await Promise.all(promises);
+  }
+};
+"""
+
+# Headless Chrome says HeadlessChrome/ in its user agent; its client hints are those of Chrome.
+# Overriding the user agent alone empties the client hints, so the real ones are read once, in a
+# file:// page (a secure context) of a throwaway browser context, and sent along with it.
+USER_AGENT_HELPER = """\
+async function swReadUserAgentMetadata(connection) {
+  const root = connection.rootSession;
+  const { sessionId: browserSessionId } = await root.send("Target.attachToBrowserTarget");
+  const browserSession = root.createChildSession(browserSessionId);
+  let browserContextId;
+  try {
+    ({ browserContextId } = await browserSession.send("Target.createBrowserContext", { disposeOnDetach: true }));
+    const url = require("url").pathToFileURL(require("path").join(__dirname, "..", "package.json")).href;
+    const { targetId } = await browserSession.send("Target.createTarget", { url, browserContextId });
+    const { sessionId } = await browserSession.send("Target.attachToTarget", { targetId, flatten: true });
+    const page = browserSession.createChildSession(sessionId);
+    try {
+      const expression = `location.protocol !== "file:" || !navigator.userAgentData ? null : navigator.userAgentData.getHighEntropyValues(["architecture", "bitness", "formFactors", "fullVersionList", "model", "platformVersion", "uaFullVersion", "wow64"]).then((v) => ({ brands: v.brands, fullVersionList: v.fullVersionList, fullVersion: v.uaFullVersion, platform: v.platform, platformVersion: v.platformVersion, architecture: v.architecture, model: v.model, mobile: v.mobile, bitness: v.bitness, wow64: v.wow64, formFactors: v.formFactors }))`;
+      for (let attempt = 0; attempt < 100; ++attempt) {
+        const response = await page.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }).catch(() => null);
+        const metadata = response?.result?.value;
+        if (metadata && metadata.brands?.length)
+          return metadata;
+        await new Promise((f) => setTimeout(f, 20));
+      }
+      return null;
+    } finally {
+      page.dispose();
+    }
+  } finally {
+    if (browserContextId)
+      await browserSession.send("Target.disposeBrowserContext", { browserContextId }).catch(() => {
+      });
+    await root.send("Target.detachFromTarget", { sessionId: browserSessionId }).catch(() => {
+    });
+    browserSession.dispose();
+  }
+}
+function swUserAgentOverride(options, browser) {
+  if (!options.userAgent && browser._swUserAgent)
+    return { userAgent: browser._swUserAgent, acceptLanguage: options.locale, userAgentMetadata: browser._swUserAgentMetadata };
+  return { userAgent: options.userAgent || "", acceptLanguage: options.locale, userAgentMetadata: calculateUserAgentMetadata(options) };
+}
+"""
+
+HEADLESS_USER_AGENT = """\
+        browser._isEdge = version3.product.startsWith("Edg/");
+        if (!browser.options.headful && version3.userAgent.includes("HeadlessChrome/") && !process.env.STEALTHWRIGHT_KEEP_HEADLESS_USER_AGENT) {
+          const swMetadata = await swReadUserAgentMetadata(connection).catch(() => null);
+          if (swMetadata) {
+            for (const key of ["brands", "fullVersionList"]) {
+              const seen = /* @__PURE__ */ new Set();
+              swMetadata[key] = (swMetadata[key] || []).map((entry) => entry.brand === "HeadlessChrome" ? { ...entry, brand: "Chromium" } : entry).filter((entry) => !seen.has(entry.brand) && seen.add(entry.brand));
+            }
+            browser._swUserAgent = version3.userAgent.replace(/HeadlessChrome\\/(\\d+)[\\d.]*/, "Chrome/$1.0.0.0");
+            browser._swUserAgentMetadata = swMetadata;
+            browser._userAgent = browser._swUserAgent;
+          }
+        }
 """
 
 BLINK_FEATURES_MERGE = """\
@@ -159,12 +336,27 @@ BLINK_FEATURES_MERGE = """\
       async waitForReadyState("""
 
 
+def js_string(text: str) -> str:
+    """Text as it is written inside a single-quoted JS string of the bundle (generated sources)."""
+    assert "'" not in text and "\\" not in text
+    return text.replace("\n", "\\n")
+
+
 def driver_patches(binding_name: str, controller_name: str) -> list[Patch]:
     patches: list[Patch] = []
 
     # Launch switches: the ones that only an automated Chromium has.
-    for switch in ("--disable-component-update", "--disable-default-apps", "--disable-extensions", "--disable-popup-blocking"):
+    # --disable-ipc-flooding-protection: a page sees that more than 200 history.replaceState() calls
+    # in 10 seconds all go through.
+    for switch in ("--disable-component-update", "--disable-default-apps", "--disable-extensions", "--disable-popup-blocking",
+                   "--disable-ipc-flooding-protection"):
         patches.append(Patch(f"switch {switch}", CHROMIUM_SWITCHES, f'      "{switch}",\n', ""))
+    # Chromium features that a real Chrome keeps: with MediaRouter off (Presentation / Remote
+    # Playback APIs without a backend), Fingerprint classifies the browser as chromium_automation;
+    # with ThirdPartyStoragePartitioning off, an iframe of this site nested in another site reads
+    # the first-party storage.
+    for feature in ("MediaRouter", "ThirdPartyStoragePartitioning"):
+        patches.append(Patch(f"feature {feature}", CHROMIUM_SWITCHES, f'      "{feature}",\n', ""))
     patches.append(Patch(
         "disable AutomationControlled",
         CHROMIUM,
@@ -216,8 +408,7 @@ def driver_patches(binding_name: str, controller_name: str) -> list[Patch]:
             '      async exposePlaywrightBinding() {\n        await this._client.send("Runtime.addBinding", { name: PageBinding.kBindingName });\n      }',
             "      async exposePlaywrightBinding() {\n"
             '        const mainContextIds = [...this._contextIdToContext].filter(([, context]) => context.world === "main").map(([contextId]) => contextId);\n'
-            '        await Promise.all(mainContextIds.map((executionContextId) => this._client.send("Runtime.addBinding", { name: PageBinding.kBindingName, executionContextId }).catch(() => {\n'
-            "        })));\n"
+            "        await Promise.all(mainContextIds.map((executionContextId) => this._swAddBinding(executionContextId)));\n"
             "      }",
         ),
         # Dedicated workers.
@@ -234,6 +425,15 @@ def driver_patches(binding_name: str, controller_name: str) -> list[Patch]:
             "worker context discovery",
             CR_PAGE,
             '        void session._sendMayFail("Runtime.runIfWaitingForDebugger");\n',
+            "        if (!this._swWorkerEventDomains)\n"
+            "          this._swWorkerEventDomains = /* @__PURE__ */ new Map();\n"
+            "        const swDomains = new SwEventDomains(\n"
+            "          session,\n"
+            "          (message) => this._page.addConsoleMessage(worker, message.type, [], message.location, message.text, Date.now()),\n"
+            "          (pageError) => this._page.addPageError(pageError.error, pageError.location)\n"
+            "        );\n"
+            "        this._swWorkerEventDomains.set(session, swDomains);\n"
+            '        void swDomains.update(swWantsEvent(this._page, "console"), swWantsEvent(this._page, "pageError"));\n'
             '        void session._sendMayFail("Runtime.runIfWaitingForDebugger");\n'
             "        void swDiscoverWorkerContext(session).then((delegate) => delegate && worker.createExecutionContext(delegate));\n",
         ),
@@ -266,6 +466,153 @@ def driver_patches(binding_name: str, controller_name: str) -> list[Patch]:
             "          if (this.browserContext._browser.majorVersion() < 143)\n"
             "            this.workerScriptLoaded();\n"
             "        });\n",
+        ),
+    ]
+
+    # Console messages and page errors: Console / Debugger domains, while a client listens.
+    patches += [
+        Patch("event domains helper", CR_PAGE, "function calculateUserAgentMetadata(options) {",
+              EVENT_DOMAINS_HELPER + USER_AGENT_HELPER + "function calculateUserAgentMetadata(options) {"),
+        Patch(
+            "event domains on page sessions",
+            CR_PAGE,
+            '          this._client.send("Log.enable", {}),\n',
+            '          this._client.send("Log.enable", {}),\n          this._swUpdateEventDomains(),\n',
+        ),
+        Patch(
+            "event domains of a page",
+            CR_PAGE,
+            "      async exposePlaywrightBinding() {\n        await this._forAllFrameSessions((frame) => frame.exposePlaywrightBinding());\n      }",
+            "      async exposePlaywrightBinding() {\n        await this._forAllFrameSessions((frame) => frame.exposePlaywrightBinding());\n      }\n"
+            "      async _swUpdateEventDomains() {\n        await Promise.all([...this._sessions.values()].map((session) => session._swUpdateEventDomains()));\n      }",
+        ),
+        Patch(
+            "protocol pageError subscription (page)",
+            VALIDATOR,
+            '    scheme.PageUpdateSubscriptionParams = tObject({\n      event: tEnum(["console", ',
+            '    scheme.PageUpdateSubscriptionParams = tObject({\n      event: tEnum(["pageError", "console", ',
+        ),
+        Patch(
+            "protocol pageError subscription (context)",
+            VALIDATOR,
+            '    scheme.BrowserContextUpdateSubscriptionParams = tObject({\n      event: tEnum(["console", ',
+            '    scheme.BrowserContextUpdateSubscriptionParams = tObject({\n      event: tEnum(["pageError", "console", ',
+        ),
+        Patch(
+            "page subscriptions switch event domains",
+            PAGE_DISPATCHER,
+            "          await this._page.setFileChooserInterceptedBy(progress2, params2.enabled, this);\n"
+            "        if (params2.enabled)\n          this._subscriptions.add(params2.event);\n        else\n          this._subscriptions.delete(params2.event);\n      }",
+            "          await this._page.setFileChooserInterceptedBy(progress2, params2.enabled, this);\n"
+            "        if (params2.enabled)\n          this._subscriptions.add(params2.event);\n        else\n          this._subscriptions.delete(params2.event);\n"
+            "        await swSetEventInterest(this._page.browserContext, params2.event, this, this._page, params2.enabled);\n      }",
+        ),
+        Patch(
+            "console messages subscribe",
+            PAGE_DISPATCHER,
+            '        this._subscriptions.add("console");\n        return { messages:',
+            '        this._subscriptions.add("console");\n'
+            '        await swSetEventInterest(this._page.browserContext, "console", this, this._page, true);\n'
+            "        return { messages:",
+        ),
+        Patch(
+            "page errors subscribe",
+            PAGE_DISPATCHER,
+            "      async pageErrors(params2, progress2) {\n",
+            "      async pageErrors(params2, progress2) {\n"
+            '        await swSetEventInterest(this._page.browserContext, "pageError", this, this._page, true);\n',
+        ),
+        Patch(
+            "context subscriptions switch event domains",
+            CONTEXT_DISPATCHER,
+            "        if (params2.enabled)\n          this._subscriptions.add(params2.event);\n        else\n          this._subscriptions.delete(params2.event);\n      }",
+            "        if (params2.enabled)\n          this._subscriptions.add(params2.event);\n        else\n          this._subscriptions.delete(params2.event);\n"
+            "        await swSetEventInterest(this._context, params2.event, this, null, params2.enabled);\n      }",
+        ),
+    ]
+
+    # Headless: the user agent says Chrome/, with the client hints of the browser.
+    patches += [
+        Patch("headless user agent", CR_BROWSER, '        browser._isEdge = version3.product.startsWith("Edg/");\n', HEADLESS_USER_AGENT),
+        Patch(
+            "user agent override (page)",
+            CR_PAGE,
+            '        await session.send("Emulation.setUserAgentOverride", {\n          userAgent: options.userAgent || "",\n'
+            "          acceptLanguage: options.locale,\n          userAgentMetadata: calculateUserAgentMetadata(options)\n        });",
+            '        await session.send("Emulation.setUserAgentOverride", swUserAgentOverride(options, this._crPage._browserContext._browser));',
+        ),
+        Patch(
+            "user agent override on new pages",
+            CR_PAGE,
+            "          if (options.userAgent || options.locale)\n            promises2.push(this._updateUserAgent());",
+            "          if (options.userAgent || options.locale || this._crPage._browserContext._browser._swUserAgent)\n            promises2.push(this._updateUserAgent());",
+        ),
+        Patch(
+            "user agent override on workers",
+            CR_PAGE,
+            "        if (options.userAgent || options.locale)\n          this._updateUserAgent(session)",
+            "        if (options.userAgent || options.locale || this._crPage._browserContext._browser._swUserAgent)\n          this._updateUserAgent(session)",
+        ),
+        Patch(
+            "user agent override (service worker)",
+            CR_SERVICE_WORKER,
+            '        await this._session.send("Emulation.setUserAgentOverride", {\n          userAgent: options.userAgent || "",\n'
+            "          acceptLanguage: options.locale,\n          userAgentMetadata: calculateUserAgentMetadata(options)\n        }).catch(() => {",
+            '        await this._session.send("Emulation.setUserAgentOverride", swUserAgentOverride(options, this.browserContext._browser)).catch(() => {',
+        ),
+        Patch(
+            "user agent override on service workers",
+            CR_SERVICE_WORKER,
+            '        session.on("Inspector.targetCrashed", () => this.destroyExecutionContext("Service worker restarted"));\n',
+            '        session.on("Inspector.targetCrashed", () => this.destroyExecutionContext("Service worker restarted"));\n'
+            "        if (this.browserContext._browser._swUserAgent && !(this._networkManager && this._isNetworkInspectionEnabled()))\n"
+            "          void this.updateUserAgent();\n",
+        ),
+    ]
+
+    # Exposed functions can be called from the start of a document: until the driver has added
+    # the binding to the new main world, the calls wait in the page and are sent when it has.
+    # The binding function that Runtime.addBinding puts on the global object (native, no name) is
+    # taken by the controller and the global deleted.
+    patches += [
+        Patch(
+            "queue binding calls",
+            BINDINGS_CONTROLLER_SOURCE,
+            js_string("    const payload = { name: bindingName, seq, serializedArgs };\n"
+                      "    this._global[this._globalBindingName](JSON.stringify(payload));\n"
+                      "    return promise;\n  }\n"),
+            js_string("    const payload = { name: bindingName, seq, serializedArgs };\n"
+                      "    this.swCaptureBinding();\n"
+                      "    if (this._swBinding && !this._swPending?.length)\n"
+                      "      this._swBinding(JSON.stringify(payload));\n"
+                      "    else\n"
+                      "      (this._swPending || (this._swPending = [])).push(JSON.stringify(payload));\n"
+                      "    return promise;\n  }\n"
+                      "  swCaptureBinding() {\n"
+                      "    const binding = this._global[this._globalBindingName];\n"
+                      "    if (typeof binding !== \"function\")\n"
+                      "      return;\n"
+                      "    this._swBinding = binding;\n"
+                      "    try {\n"
+                      "      delete this._global[this._globalBindingName];\n"
+                      "    } catch {\n"
+                      "    }\n"
+                      "  }\n"
+                      "  swFlushPending() {\n"
+                      "    this.swCaptureBinding();\n"
+                      "    if (!this._swBinding)\n"
+                      "      return;\n"
+                      "    const pending = this._swPending || [];\n"
+                      "    this._swPending = [];\n"
+                      "    for (const payload of pending)\n"
+                      "      this._swBinding(payload);\n"
+                      "  }\n"),
+        ),
+        Patch(
+            "capture binding on creation",
+            BINDINGS_CONTROLLER_SOURCE,
+            js_string("    this._global = global;\n    this._globalBindingName = globalBindingName;\n  }\n"),
+            js_string("    this._global = global;\n    this._globalBindingName = globalBindingName;\n    this.swCaptureBinding();\n  }\n"),
         ),
     ]
 

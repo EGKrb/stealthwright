@@ -41,9 +41,12 @@ produit jamais un driver à moitié patché.
 | `Runtime.enable` (pages, iframes, OOPIF) | Jamais envoyé. Les contextes d'exécution de chaque nouveau document sont créés par le driver : le monde isolé par `Page.createIsolatedWorld`, le monde principal retrouvé par `DOM.resolveNode` sur le document (l'identifiant de contexte est lu dans le `RemoteObjectId`). |
 | `Runtime.enable` (workers, service workers) | Jamais envoyé. Le contexte est retrouvé par `Runtime.evaluate("globalThis")`. |
 | `navigator.webdriver` | `--disable-blink-features=AutomationControlled`, fusionné avec un éventuel `--disable-blink-features` de l'utilisateur. |
-| Switches propres à l'automatisation | Retirés : `--disable-extensions`, `--disable-default-apps`, `--disable-component-update`, `--disable-popup-blocking`. |
+| Switches propres à l'automatisation | Retirés : `--disable-extensions`, `--disable-default-apps`, `--disable-component-update`, `--disable-popup-blocking`, `--disable-ipc-flooding-protection` (sans lui, plus de 200 `history.replaceState()` en 10 secondes passent tous, ce qu'une page voit). |
+| Fonctionnalités Chromium désactivées par Playwright | `MediaRouter` et `ThirdPartyStoragePartitioning` restent actives, comme dans un vrai Chrome. Sans `MediaRouter`, Fingerprint classe le navigateur `chromium_automation` (vérifié en isolant chaque switch sur un Chrome lancé à la main). Sans partitionnement, une iframe de ce site, imbriquée dans un autre site, lit le stockage de la page (test `storagePartitioning` de rebrowser). |
 | Globaux `__playwright__binding__*` | Renommés en identifiants aléatoires tirés à chaque construction, et le binding n'est ajouté qu'au monde principal de chaque document. |
+| Fonction native sans nom laissée par `Runtime.addBinding` | Le contrôleur des bindings la récupère et supprime la globale, dans la foulée de son ajout. |
 | `//# sourceURL=` des scripts d'init lus depuis un fichier | Retiré côté client. |
+| `HeadlessChrome/` dans l'user agent (headless) | Le driver lit une fois les vraies Client Hints du navigateur (dans une page `file://` d'un contexte jetable), puis envoie à chaque page et worker l'user agent `Chrome/<version>.0.0.0` avec ces Client Hints. Remplacer l'user agent seul viderait `navigator.userAgentData` : ce serait pire. Avec `chromium-headless-shell` (le headless par défaut sans `channel`), la marque `HeadlessChrome` est retirée des Client Hints. Une option `user_agent` passée au contexte reste prioritaire. |
 
 ### `isolated_context`
 
@@ -70,14 +73,47 @@ p.chromium.launch_persistent_context(
 )
 ```
 
-En headless, Chrome s'annonce `HeadlessChrome` dans son user agent : stealthwright n'y touche pas.
+Le headless (`headless=True`, de préférence avec `channel="chrome"`) passe aussi les tests ci-dessous,
+mais le mode fenêtré reste plus proche d'un vrai utilisateur (rendu GPU, polices, taille d'écran).
+
+## Console, erreurs de page et fonctions exposées
+
+`page.on("console")`, `context.on("console")`, `page.on("pageerror")` et `context.on("weberror")`
+fonctionnent, sans le domaine `Runtime` :
+
+- la console passe par le domaine CDP `Console`, qui ne transmet que le texte du message ;
+- les erreurs non rattrapées passent par le domaine `Debugger` : le navigateur s'arrête sur chaque
+  exception non rattrapée (et chaque promesse rejetée sans gestionnaire), le driver relève l'erreur et
+  relance aussitôt. Les points d'arrêt sont désactivés : une instruction `debugger;` ne bloque pas la page.
+
+Chacun a un coût qu'une page peut mesurer, et n'est donc activé **que tant qu'un écouteur est
+branché** (ou après un appel à `page.console_messages()` / `page.page_errors()`). Mesuré par rapport
+à un calcul de référence : `console.log` coûte environ 3 fois plus cher avec un écouteur `console`
+(contre 20 fois avec Playwright d'origine), et chaque `throw` environ 9 fois plus cher avec un
+écouteur `pageerror`. Sans écouteur, rien n'est activé et rien ne se mesure. Pour la discrétion,
+retirer l'écouteur (`page.remove_listener(...)`) dès qu'il ne sert plus.
+
+Une fonction exposée (`expose_function`, `expose_binding`) peut être appelée dès le début du document,
+y compris depuis un script d'init ou un `<script>` du `<head>` : tant que le driver n'a pas installé le
+binding dans le nouveau document, les appels attendent dans la page et partent dès qu'il l'a fait. La
+promesse renvoyée se résout normalement.
 
 ## Limites
 
-- `page.on("console")` et `page.on("pageerror")` ne reçoivent plus rien : ces événements viennent du
-  domaine `Runtime`, qui n'est plus activé. Même chose pour la console et les erreurs des workers.
-- Une fonction exposée (`expose_function`, `expose_binding`) est installée juste après la création du
-  document : un script exécuté au tout début du document (script d'init) ne peut pas encore l'appeler.
+- Les messages de console n'ont que leur texte : `message.args` est vide, et un objet s'affiche
+  `[object Object]` (comme `String(objet)`).
+- Les erreurs de page sont lues par le débogueur : pour une erreur dont la page a redéfini `stack`,
+  ce getter est appelé, ce que la page peut voir. Seulement avec un écouteur `pageerror`.
+- La console et les erreurs des service workers ne sont pas relevées (celles des workers dédiés oui).
+- En headless, le `navigator.userAgent` d'un **service worker** dit toujours `HeadlessChrome` : Chrome
+  n'y applique pas les remplacements d'user agent (l'option `user_agent` de Playwright non plus). Le
+  switch `--user-agent` le corrigerait, mais il vide les Client Hints détaillées
+  (`fullVersionList`, `platformVersion`). Les pages et les workers dédiés sont corrects.
+- `STEALTHWRIGHT_KEEP_HEADLESS_USER_AGENT=1` garde l'user agent `HeadlessChrome` d'origine.
+- Le stockage des iframes tierces est partitionné, comme dans Chrome : contrairement à Playwright, une
+  iframe d'un autre site ne partage pas le stockage qu'elle aurait en page principale.
+- Media Router actif : une page qui utilise Cast ou la Presentation API peut déclencher la recherche
+  d'appareils sur le réseau local, comme dans un Chrome normal.
 - Seul Chromium est patché ; Firefox et WebKit restent ceux de Playwright.
 - L'émulation du focus (`Emulation.setFocusEmulationEnabled`) est conservée.
 
@@ -96,6 +132,27 @@ sérialiseur de DevTools) ne se déclenche plus. La page mesure plutôt le coût
 `Runtime` activé, chaque appel est sérialisé pour DevTools et coûte environ 15 fois plus cher,
 rapporté à un calcul de référence. Mesuré : rapport d'environ 55 avec Playwright d'origine et
 d'environ 3 avec stealthwright.
+
+`tests/test_events.py` couvre la console, les erreurs de page (y compris que les domaines `Console` et
+`Debugger` ne coûtent rien tant que personne n'écoute), les fonctions exposées appelées dès le début du
+document et l'user agent en headless (pages, workers, Client Hints).
+
+Résultats du 2026-12-12 (Chrome 158, Windows), stealthwright fenêtré avec `no_viewport=True` et
+headless : défis Cloudflare de scrapingcourse.com passés, leboncoin.fr (DataDome) chargé, BrowserScan
+« Normal », deviceandbrowserinfo.com « You are human! », bot.sannysoft.com sans échec, Fingerprint
+« Not detected », rebrowser-bot-detector entièrement vert (en headless, seul `viewport` reste jaune,
+faute de `no_viewport`). Playwright d'origine est bloqué par Cloudflare et détecté partout ailleurs.
+
+`experiments/fp_bisect.py` lance Chrome à la main (sans automatisation pendant le chargement) avec un
+ensemble de switches choisi, et relève le verdict de Fingerprint : c'est ainsi que `MediaRouter` a été
+isolé.
+
+`experiments/antibot.py` visite des pages publiques de détection de bots et des pages protégées par
+Cloudflare et DataDome, et garde capture et texte de chaque page :
+
+```sh
+.venv-test/Scripts/python experiments/antibot.py sortie stealth-headless stealth-headed stock-headed
+```
 
 `tests/test_api.py` vérifie que l'API fonctionne toujours : navigation, saisie, iframes (y compris
 cross-origin, dans un autre processus), popups, `expose_function`, scripts d'init, routes, workers,
