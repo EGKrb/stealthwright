@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html>
+<head><title>cross</title></head>
+<body>
+<p>top</p>
+<script>
+  // The child is served from the other host name of the same server: another site, so another process.
+  const other = location.hostname === "127.0.0.1" ? "localhost" : "127.0.0.1";
+  const frame = document.createElement("iframe");
+  frame.id = "oopif";
+  frame.src = `${location.protocol}//${other}:${location.port}/pages/child.html`;
+  document.body.appendChild(frame);
+</script>
+</body>
+</html>

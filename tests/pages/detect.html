@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html>
+<head><title>detect</title></head>
+<body>
+<p id="status">pending</p>
+<script>
+  // Signals an anti-bot script can read from the page, without any help from the automation.
+  window.secret = 42;
+
+  // With the Runtime domain enabled, every console call is serialized for DevTools: logging objects
+  // costs an order of magnitude more, relative to plain JavaScript work. On Chrome 158 the older
+  // probe (a getter on Error.stack read by the serializer) no longer fires.
+  function consoleCostRatio() {
+    const best = (fn) => {
+      let result = Infinity;
+      for (let round = 0; round < 5; round++) {
+        const start = performance.now();
+        fn();
+        result = Math.min(result, performance.now() - start);
+      }
+      return Math.max(result, 0.1);
+    };
+    const logging = best(() => { for (let i = 0; i < 2000; i++) console.log({ a: i, b: [1, 2, 3] }); });
+    const work = best(() => { let s = 0; for (let i = 0; i < 2e6; i++) s += i % 7; return s; });
+    return logging / work;
+  }
+
+  window.__collect = () => {
+    const ratio = consoleCostRatio();
+    const automationGlobals = Object.getOwnPropertyNames(window).filter((name) => /playwright|__pw|puppeteer|cdc_/i.test(name));
+    return {
+      consoleCostRatio: ratio,
+      cdpRuntime: ratio > 15,
+      webdriver: navigator.webdriver,
+      automationGlobals,
+      userAgent: navigator.userAgent,
+    };
+  };
+  document.getElementById("status").textContent = "ready";
+</script>
+</body>
+</html>

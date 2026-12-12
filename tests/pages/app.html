@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html>
+<head><title>app</title></head>
+<body>
+<input id="name">
+<button id="go" onclick="document.getElementById('out').textContent = 'hello ' + document.getElementById('name').value">go</button>
+<p id="out"></p>
+<button id="sum" onclick="window.add(2, 3).then((v) => document.getElementById('total').textContent = String(v))">sum</button>
+<p id="total"></p>
+<a id="popup" href="/pages/app.html?popup=1" target="_blank">popup</a>
+<iframe id="child" src="/pages/child.html"></iframe>
+<script>
+  window.secret = "main-world";
+  setTimeout(() => { window.late = true; }, 300);
+</script>
+</body>
+</html>

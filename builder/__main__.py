@@ -1,0 +1,81 @@
+"""stealthwright-build: downloads a Playwright wheel, patches it and writes the stealthwright wheel.
+
+    python -m builder                      # latest Playwright, this platform
+    python -m builder --playwright 1.66.0 --platform manylinux1_x86_64
+    python -m builder --wheel playwright-1.66.0-py3-none-win_amd64.whl
+"""
+
+from __future__ import annotations
+
+import argparse
+import email
+import json
+import shutil
+import tempfile
+import zipfile
+from pathlib import Path
+
+from . import __version__
+from .jspatch import patch_bundle
+from .pypatch import PACKAGE, patch_client
+from .wheel import current_platform_tag, download_playwright_wheel, latest_playwright_version, wheel_tags, write_wheel
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def build(source_wheel: Path, out_dir: Path) -> Path:
+    version, tag = wheel_tags(source_wheel)
+    with tempfile.TemporaryDirectory(prefix="stealthwright-") as work:
+        work_dir = Path(work)
+        with zipfile.ZipFile(source_wheel) as archive:
+            archive.extractall(work_dir)
+        dist_info = next(work_dir.glob("playwright-*.dist-info"))
+        metadata = email.message_from_string((dist_info / "METADATA").read_text(encoding="utf-8"))
+        licenses = {p.relative_to(dist_info).as_posix().removeprefix("licenses/"): p.read_bytes()
+                    for p in dist_info.rglob("*") if p.is_file() and ("LICENSE" in p.name.upper() or "NOTICE" in p.name.upper())}
+
+        bundle_path = work_dir / "playwright" / "driver" / "package" / "lib" / "coreBundle.js"
+        bundle, report = patch_bundle(bundle_path.read_text(encoding="utf-8"))
+        bundle_path.write_text(bundle, encoding="utf-8")
+
+        package = patch_client(work_dir)
+        (package / "_stealthwright.json").write_text(json.dumps({
+            "builder": __version__,
+            "playwright": version,
+            "driver_patches": report.applied,
+            "binding_name": report.binding_name,
+            "binding_controller_name": report.controller_name,
+        }, indent=2), encoding="utf-8")
+
+        readme = (ROOT / "README.md").read_text(encoding="utf-8") if (ROOT / "README.md").exists() else ""
+        wheel = write_wheel(
+            package, version, tag,
+            requires=metadata.get_all("Requires-Dist") or [],
+            requires_python=metadata.get("Requires-Python", ">=3.9"),
+            licenses=licenses, readme=readme, out_dir=out_dir,
+        )
+    print(f"{len(report.applied)} driver patches applied, binding names {report.binding_name} / {report.controller_name}")
+    return wheel
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="stealthwright-build", description=__doc__.split("\n")[0])
+    parser.add_argument("--playwright", help="Playwright version (default: the latest on PyPI)")
+    parser.add_argument("--platform", default=current_platform_tag(), help="wheel platform tag (default: %(default)s)")
+    parser.add_argument("--wheel", type=Path, help="a local playwright wheel instead of a download")
+    parser.add_argument("--out", type=Path, default=ROOT / "dist", help="output directory (default: %(default)s)")
+    parser.add_argument("--cache", type=Path, default=ROOT / ".cache", help="download cache (default: %(default)s)")
+    args = parser.parse_args()
+
+    if args.wheel:
+        source = args.wheel
+    else:
+        args.cache.mkdir(parents=True, exist_ok=True)
+        version = args.playwright or latest_playwright_version()
+        source = download_playwright_wheel(version, args.platform, args.cache)
+    wheel = build(source, args.out)
+    print(f"{PACKAGE} wheel: {wheel}")
+
+
+if __name__ == "__main__":
+    main()
