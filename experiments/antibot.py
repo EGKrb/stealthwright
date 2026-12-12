@@ -31,7 +31,7 @@ def run(config, out, only):
         # stealth-headless-fp: a browserforge fingerprint applied by stealthwright.fingerprint
         if "-fp" in config:
             from stealthwright import fingerprint
-            fp = fingerprint.generate()
+            fp = fingerprint.generate(headless=launch["headless"], channel=launch.get("channel"))
             (out / f"{config}-fingerprint.json").write_text(fp.dumps(), encoding="utf-8")
             launch = fingerprint.launch_options(fp, **launch)
             print(config, "args", launch["args"], flush=True)

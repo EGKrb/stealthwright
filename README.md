@@ -85,36 +85,54 @@ mais le mode fenêtré reste plus proche d'un vrai utilisateur (rendu GPU, polic
 `stealthwright.fingerprint` tire une empreinte avec le générateur de
 [browserforge](https://github.com/daijro/browserforge) (réseau bayésien appris sur de vraies visites,
 données du paquet `apify_fingerprint_datapoints`, installé par l'extra `fingerprint`). L'empreinte est
-toujours celle d'un Chrome de bureau sur le système de la machine. Elle n'est appliquée que par
-les switches de Chrome et par CDP, sans aucun script dans la page : les injecteurs de browserforge,
-qui réécrivent `navigator`, `screen` ou WebGL par des `Proxy`, ne sont pas repris.
+appliquée uniquement par les switches de Chrome et par CDP, sans aucun script dans la page. Les
+injecteurs de browserforge (des `Proxy` qui réécrivent `navigator`, `screen` ou WebGL) ne sont pas
+repris.
+
+Ce que Chrome ne laisse pas changer sans script n'est pas inventé : le tirage est **conditionné par la
+vraie machine**. Une sonde relève une fois ce que montre le navigateur que stealthwright va lancer :
+user agent, Client Hints, en-têtes, GPU (WebGL), `deviceMemory`, polices installées, fuseau, langues et,
+sous Windows, l'écran réel. Elle lance ce navigateur quelques secondes en headless sur une page locale, et
+son résultat reste un jour en cache dans `<temp>/stealthwright/machine-*.json`. Le réseau de
+browserforge est contraint par ces valeurs (GPU, mémoire, polices, user agent le plus proche, écran en
+fenêtré), et tire le reste pour aller avec : écran du headless, fenêtre, nombre de cœurs.
 
 ```py
 from stealthwright import fingerprint
 from stealthwright.sync_api import sync_playwright
 
-fp = fingerprint.generate()            # langues de la machine ; locale="de-DE" pour d'autres
+fp = fingerprint.generate(headless=True)     # headless=False : écran réel, fenêtre tirée
 with sync_playwright() as p:
-    browser = p.chromium.launch(**fingerprint.launch_options(fp, headless=True, channel="chrome"))
+    browser = p.chromium.launch(**fingerprint.launch_options(fp, channel="chrome"))
     page = browser.new_page()
+
+# derrière un proxy : fuseau et langues de son IP de sortie
+fp = fingerprint.generate(proxy="http://hote:port")
+browser = p.chromium.launch(**fingerprint.launch_options(fp, proxy={"server": "http://hote:port"}))
 ```
 
-| Appliqué | Comment |
-| --- | --- |
-| Écran, zone de travail, rapport de pixels, fenêtre (headless seulement) | `--screen-info` (taille en pixels physiques, `devicePixelRatio`, barre des tâches de l'empreinte), `--window-position` et `--window-size` (taille extérieure de la fenêtre de l'empreinte). Pages et captures suivent. En fenêtré, l'écran et la fenêtre réels restent. |
-| Langues | `--lang` et `--accept-lang` : `navigator.language(s)`, `Intl`, en-tête `Accept-Language`, aussi dans les workers. Par défaut celles de la machine, qui vont avec son fuseau horaire et le plus souvent avec son IP. Une locale seule est complétée comme le fait Chrome (`de-DE` → `de-DE, de, en-US, en`). |
-| Nombre de cœurs | `navigator.hardwareConcurrency` par `Emulation.setHardwareConcurrencyOverride`, envoyé avant le premier script des pages, iframes, popups, workers dédiés et service workers. `launch_options` le passe au driver par `--stealthwright-hardware-concurrency=N`, retiré de la ligne de commande avant le lancement. |
+| Élément | Valeur | Appliqué par |
+| --- | --- | --- |
+| User agent, Client Hints | réels (la version de Chrome se vérifie par ses fonctionnalités) | — (déjà ceux du navigateur) |
+| En-têtes | ceux de Chrome (`sec-ch-ua`, `User-Agent`, `Accept` relevés par la sonde, `Sec-Fetch-*` d'une navigation tapée), `Accept-Language` des langues de l'empreinte ; dans `fp.headers`, pour un client HTTP qui doit se présenter pareil | `--accept-lang` |
+| GPU, `deviceMemory`, polices | réels ; le reste de l'empreinte est tiré pour un appareil qui les a | — |
+| Écran, rapport de pixels, zone de travail | headless : tirés (`Screen(...)` pour les borner). Fenêtré : l'écran réel, que Chrome ne laisse pas émuler (`Emulation.addScreen` n'existe qu'en headless, et `setDeviceMetricsOverride` donnerait un écran sans barre des tâches) | `--screen-info` (headless) |
+| Fenêtre | tirée, dans la zone de travail de l'écran | `--window-position`, `--window-size` (avec `no_viewport=True` en fenêtré, les pages la suivent) |
+| Langues | de la machine, de l'IP du proxy, ou `locale="de-DE"` (complétée comme Chrome : `de-DE, de, en-US, en`) | `--lang`, `--accept-lang` : `navigator.language(s)`, `Intl`, `Accept-Language`, workers compris |
+| Fuseau horaire | de la machine, de l'IP du proxy (`fingerprint.locate()` interroge ipapi.co puis ipinfo.io à travers le proxy), ou `timezone="Europe/Berlin"` | `Emulation.setTimezoneOverride` dans chaque contexte sans `timezone_id` : pages, iframes, workers, service workers, shared workers |
+| Nombre de cœurs | tiré | `Emulation.setHardwareConcurrencyOverride`, avant le premier script des pages, iframes, popups et de tous les workers |
 
-Restent ceux du vrai navigateur et de la vraie machine : l'user agent et ses Client Hints (une
-autre version de Chrome se trahit), le GPU (WebGL), `deviceMemory`, les polices, les codecs, le fuseau
-horaire. Les changer demanderait des surcharges JavaScript, que les détecteurs repèrent plus
-sûrement qu'une configuration courante.
+Les cœurs et le fuseau passent au driver par `--stealthwright-hardware-concurrency=N` et
+`--stealthwright-timezone=…`, retirés de la ligne de commande avant le lancement. Les shared workers,
+que Playwright laisse filer, reçoivent les mêmes surcharges que les pages (cœurs, fuseau, user agent et
+Client Hints en headless) avant leur premier script.
 
 `launch_options(fp, headless=..., args=[...], **options)` renvoie les options de `launch()` ou de
-`launch_persistent_context()` ; les `args` passés viennent après ceux de l'empreinte et l'emportent.
-`launch_args(fp, headless=...)` ne renvoie que les arguments. `fp.dumps()` et `fingerprint.loads()`
-gardent une empreinte, pour la remontrer avec le même profil. `Screen(min_width=..., max_width=...)`
-borne l'écran tiré : `fingerprint.generate(screen=fingerprint.Screen(min_width=1920))`.
+`launch_persistent_context()` ; `headless` vaut par défaut le mode pour lequel l'empreinte a été
+tirée, et les `args` passés viennent après ceux de l'empreinte et l'emportent. `launch_args(fp)` ne
+renvoie que les arguments. `fp.dumps()` et `fingerprint.loads()` gardent une empreinte, pour la
+remontrer avec le même profil. `fingerprint.machine()` donne le relevé de la sonde
+(`machine(refresh=True)` le refait).
 
 ## Console, erreurs de page et fonctions exposées
 
@@ -158,8 +176,9 @@ promesse renvoyée se résout normalement.
   iframe d'un autre site ne partage pas le stockage qu'elle aurait en page principale.
 - Media Router actif : une page qui utilise Cast ou la Presentation API peut déclencher la recherche
   d'appareils sur le réseau local, comme dans un Chrome normal.
-- `stealthwright.fingerprint` ne change pas l'écran d'un navigateur fenêtré, ni le nombre de cœurs
-  vu par un shared worker (Playwright ne s'y attache pas).
+- `stealthwright.fingerprint` relève l'écran réel d'un navigateur fenêtré sous Windows seulement ;
+  ailleurs, l'empreinte d'un navigateur fenêtré garde l'écran tiré, mais la fenêtre ne dépasse
+  jamais sa zone de travail.
 - Seul Chromium est patché ; Firefox et WebKit restent ceux de Playwright.
 - L'émulation du focus (`Emulation.setFocusEmulationEnabled`) est conservée.
 
@@ -193,10 +212,13 @@ Mêmes résultats avec une empreinte browserforge appliquée par `stealthwright.
 `stealth-headless-fp` et `stealth-headed-fp`), sans incohérence relevée par CreepJS entre la page et
 ses workers.
 
-`tests/test_fingerprint.py` vérifie l'empreinte appliquée : écran, rapport de pixels et fenêtre en
-headless, langues, `Accept-Language` et cœurs dans les pages, iframes, popups, workers et service
-workers dès leur premier script, contexte persistant, et l'absence du switch interne sur la ligne de
-commande.
+`tests/test_fingerprint.py` vérifie la sonde (valeurs réelles), une empreinte fidèle à la machine
+(user agent, Client Hints, en-têtes, GPU, mémoire, polices, écran réel en fenêtré), le fuseau et les
+langues de l'IP d'un proxy, puis l'empreinte appliquée : écran, rapport de pixels et fenêtre, langues,
+`Accept-Language` et en-têtes réels, fuseau et cœurs dans les pages, iframes, popups, workers, service
+workers et shared workers dès leur premier script, `timezone_id` du contexte prioritaire, contexte
+persistant, et l'absence des switches internes sur la ligne de commande.
+`STEALTHWRIGHT_TEST_NETWORK=1` ajoute une vraie recherche de l'IP.
 
 `experiments/fp_bisect.py` lance Chrome à la main (sans automatisation pendant le chargement) avec un
 ensemble de switches choisi, et relève le verdict de Fingerprint : c'est ainsi que `MediaRouter` a été

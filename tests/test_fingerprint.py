@@ -1,6 +1,5 @@
-"""stealthwright.fingerprint: browserforge's fingerprint, applied with switches and CDP only."""
+"""stealthwright.fingerprint: browserforge's fingerprint, true to the machine, applied with switches and CDP only."""
 
-import json
 import os
 import re
 import sys
@@ -15,22 +14,30 @@ from stealthwright import fingerprint  # noqa: E402
 from stealthwright._browserforge.fingerprints import ScreenFingerprint  # noqa: E402
 
 PAGE_STATE = """async () => {
-  const worker = new Worker(URL.createObjectURL(new Blob(['postMessage([navigator.hardwareConcurrency, navigator.languages, Intl.DateTimeFormat().resolvedOptions().locale])'])));
-  const [workerCores, workerLanguages, workerLocale] = await new Promise((resolve) => worker.onmessage = (e) => resolve(e.data));
+  const worker = new Worker(URL.createObjectURL(new Blob(['postMessage([navigator.hardwareConcurrency, navigator.languages, Intl.DateTimeFormat().resolvedOptions().locale, Intl.DateTimeFormat().resolvedOptions().timeZone])'])));
+  const [workerCores, workerLanguages, workerLocale, workerTimezone] = await new Promise((resolve) => worker.onmessage = (e) => resolve(e.data));
   return {
     screen: [screen.width, screen.height, screen.availWidth, screen.availHeight, screen.availLeft, screen.availTop],
     ratio: devicePixelRatio, window: [outerWidth, outerHeight, screenX, screenY],
     cores: navigator.hardwareConcurrency, languages: navigator.languages, locale: Intl.DateTimeFormat().resolvedOptions().locale,
-    workerCores, workerLanguages, workerLocale, userAgent: navigator.userAgent,
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, offset: new Date(2026, 0, 1).getTimezoneOffset(),
+    workerCores, workerLanguages, workerLocale, workerTimezone, userAgent: navigator.userAgent,
   };
 }"""
+
+TIMEZONE = "America/New_York"
+
+
+@pytest.fixture(scope="module")
+def real():
+    return fingerprint.machine(CHANNEL)
 
 
 @pytest.fixture(scope="module")
 def fp():
-    # A screen of the usual Windows laptop, with a pixel ratio, a window smaller than the screen
-    # and a core count unlike most machines.
-    fp = fingerprint.generate(locale="de-DE")
+    # A screen with a pixel ratio, a window smaller than the screen, a core count and a timezone
+    # unlike this machine's.
+    fp = fingerprint.generate(locale="de-DE", timezone=TIMEZONE, channel=CHANNEL)
     fp.screen = ScreenFingerprint(**{**fp.screen.__dict__, "width": 1280, "height": 720, "availWidth": 1280, "availHeight": 672,
                                      "availLeft": 0, "availTop": 0, "devicePixelRatio": 1.5, "outerWidth": 1000,
                                      "outerHeight": 600, "screenX": 40, "colorDepth": 24})
@@ -53,31 +60,83 @@ def page(browser):
     context.close()
 
 
-def test_generate_is_chrome_on_this_os():
-    fp = fingerprint.generate()
-    os_name = {"win32": "Windows", "darwin": "Mac OS X"}.get(sys.platform, "Linux")
-    assert "Chrome/" in fp.navigator.userAgent and os_name in fp.navigator.userAgent
-    assert "Mobile" not in fp.navigator.userAgent
-    assert fp.navigator.languages == fingerprint.host_languages()
-    assert all(language == language.strip() for language in fp.navigator.languages)
+def test_machine(real, page, server):
+    """The probe reads what the browser really shows."""
+    assert "Chrome/" in real.user_agent and "Headless" not in real.user_agent
+    assert real.user_agent_data["fullVersionList"] and real.user_agent_data["platformVersion"]
+    assert not any("Headless" in brand["brand"] for brand in real.user_agent_data["brands"])
+    assert real.headers["User-Agent"] == real.user_agent
+    assert real.headers["Accept"].startswith("text/html")
+    assert '"Windows"' in real.headers["sec-ch-ua-platform"] or sys.platform != "win32"
+    assert real.hardware_concurrency == os.cpu_count()
+    assert real.webgl_renderer and real.device_memory
+    page.goto(f"{server}/pages/events.html")
+    assert page.evaluate("navigator.userAgent") == real.user_agent
+    if sys.platform == "win32":
+        assert real.screen and real.screen["width"] > 0 and 1 <= real.screen["devicePixelRatio"] <= 4
+
+
+def test_generate_is_true_to_the_machine(real):
+    for headless in (True, False):
+        fp = fingerprint.generate(headless=headless, channel=CHANNEL)
+        assert fp.navigator.userAgent == real.user_agent
+        assert fp.navigator.userAgentData == real.user_agent_data
+        assert fp.navigator.platform == real.platform
+        assert fp.navigator.deviceMemory == real.device_memory
+        assert fp.videoCard.renderer == real.webgl_renderer and fp.videoCard.vendor == real.webgl_vendor
+        assert fp.fonts == real.fonts
+        assert fp.navigator.languages == real.languages
+        assert fp.timezone == real.timezone
+        assert fp.headers["User-Agent"] == real.user_agent
+        assert fp.headers["sec-ch-ua"] == real.headers["sec-ch-ua"]
+        assert fp.headers["Accept-Language"] == fingerprint.accept_language(real.languages)
+        assert fp.headers["Sec-Fetch-Mode"] == "navigate" and fp.headers["Sec-Fetch-Dest"] == "document"
+        assert fp.headless is headless
+        if not headless and real.screen:
+            s = fp.screen
+            assert {name: getattr(s, name) for name in real.screen} == real.screen
+            assert s.outerWidth <= s.availWidth and s.outerHeight <= s.availHeight
 
 
 def test_chrome_languages():
     assert fingerprint.chrome_languages("fr-FR") == ["fr-FR", "fr", "en-US", "en"]
     assert fingerprint.chrome_languages("en_GB") == ["en-GB", "en"]
     assert fingerprint.chrome_languages("en") == ["en"]
+    assert fingerprint.accept_language(["de-DE", "de", "en-US", "en"]) == "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7"
+
+
+def test_generate_with_proxy_takes_its_location(monkeypatch):
+    seen = {}
+
+    def locate(proxy, **kwargs):
+        seen["proxy"] = proxy
+        return fingerprint.Location(ip="203.0.113.7", country="JP", timezone="Asia/Tokyo", languages=["ja-JP", "ja", "en-US", "en"])
+
+    monkeypatch.setattr(fingerprint, "locate", locate)
+    fp = fingerprint.generate(proxy="http://proxy.test:8080", channel=CHANNEL)
+    assert seen["proxy"] == "http://proxy.test:8080"
+    assert fp.timezone == "Asia/Tokyo" and fp.navigator.languages == ["ja-JP", "ja", "en-US", "en"]
+    fp = fingerprint.generate(proxy="http://proxy.test:8080", locale="it-IT", timezone="Europe/Rome", channel=CHANNEL)
+    assert fp.timezone == "Europe/Rome" and fp.navigator.language == "it-IT"
+
+
+@pytest.mark.skipif(os.environ.get("STEALTHWRIGHT_TEST_NETWORK") != "1", reason="asks an IP lookup service")
+def test_locate():
+    location = fingerprint.locate(channel=CHANNEL)
+    assert location.ip and location.timezone and "/" in location.timezone
 
 
 def test_launch_args(fp):
     args = fingerprint.launch_args(fp, headless=True)
     assert args == [
         "--lang=de-DE", "--accept-lang=de-DE,de,en-US,en", "--stealthwright-hardware-concurrency=6",
+        f"--stealthwright-timezone={TIMEZONE}",
         "--screen-info={0,0 1920x1080 devicePixelRatio=1.5 workAreaBottom=72}",
         "--window-position=40,0", "--window-size=1000,600",
     ]
-    assert fingerprint.launch_args(fp, headless=False) == args[:3]
+    assert fingerprint.launch_args(fp, headless=False) == args[:4] + args[5:]
     options = fingerprint.launch_options(fp, headless=False, args=["--x"], channel="chrome")
-    assert options == {"channel": "chrome", "headless": False, "args": [*args[:3], "--x"]}
+    assert options == {"channel": "chrome", "headless": False, "args": [*args[:4], *args[5:], "--x"]}
 
 
 def test_dumps_loads(fp):
@@ -93,17 +152,35 @@ def test_applied_in_pages_and_workers(page, server):
     assert state["languages"] == state["workerLanguages"] == ["de-DE", "de", "en-US", "en"]
     # Chrome's display language: de, as in a German Chrome.
     assert state["locale"] == state["workerLocale"] == "de"
+    assert state["timezone"] == state["workerTimezone"] == TIMEZONE
+    assert state["offset"] == 300
     assert "Headless" not in state["userAgent"]
     if HEADLESS:
         assert state["screen"] == [1280, 720, 1280, 672, 0, 0]
         assert state["ratio"] == 1.5
         assert state["window"] == [1000, 600, 40, 0]
+    else:
+        assert state["window"][:2] == [1000, 600]
 
 
-def test_accept_language_header(page, server):
+def test_navigation_headers(page, server, fp, real):
     with page.expect_request(re.compile(r"events\.html")) as request:
         page.goto(f"{server}/pages/events.html")
-    assert request.value.all_headers()["accept-language"] == "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7"
+    headers = request.value.all_headers()
+    assert headers["accept-language"] == fp.headers["Accept-Language"] == "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7"
+    assert headers["user-agent"] == fp.headers["User-Agent"]
+    assert headers["sec-ch-ua"] == fp.headers["sec-ch-ua"]
+    assert headers["accept"] == fp.headers["Accept"]
+
+
+def test_context_timezone_wins(browser, server):
+    context = browser.new_context(timezone_id="Asia/Tokyo")
+    try:
+        page = context.new_page()
+        page.goto(f"{server}/pages/events.html")
+        assert page.evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone") == "Asia/Tokyo"
+    finally:
+        context.close()
 
 
 def test_cores_from_document_start(page, server):
@@ -126,6 +203,19 @@ def test_service_worker(page, server):
     worker = worker_info.value
     assert worker.evaluate("[self.startCores, navigator.hardwareConcurrency]") == [6, 6]
     assert worker.evaluate("self.startLanguages") == ["de-DE", "de", "en-US", "en"]
+    assert worker.evaluate("self.startTimezone") == TIMEZONE
+
+
+def test_shared_worker(page, server, real):
+    """Playwright lets shared workers go: they get the overrides of the pages before their first script."""
+    page.goto(f"{server}/pages/fp-shared.html")
+    state = page.evaluate("window.sharedState", isolated_context=False)
+    assert state["cores"] == 6
+    assert state["timezone"] == TIMEZONE and state["offset"] == 300
+    assert state["languages"] == ["de-DE", "de", "en-US", "en"]
+    assert state["userAgent"] == real.user_agent
+    assert state["hints"]["platformVersion"] and state["hints"]["fullVersionList"]
+    assert not any("Headless" in brand["brand"] for brand in state["hints"]["brands"])
 
 
 def test_switch_not_on_command_line(page):
@@ -150,7 +240,7 @@ def test_persistent_context(fp, stealth, tmp_path):
     try:
         page = context.pages[0] if context.pages else context.new_page()
         page.goto("about:blank")
-        assert page.evaluate("[navigator.hardwareConcurrency, navigator.language]") == [6, "de-DE"]
+        assert page.evaluate("[navigator.hardwareConcurrency, navigator.language, Intl.DateTimeFormat().resolvedOptions().timeZone]") == [6, "de-DE", TIMEZONE]
         if HEADLESS:
             assert page.evaluate("[screen.width, devicePixelRatio, outerWidth]") == [1280, 1.5, 1000]
     finally:

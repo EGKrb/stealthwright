@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<html>
+<head><title>shared worker</title></head>
+<body>
+<script>
+window.sharedState = new Promise((resolve) => {
+  const worker = new SharedWorker("/pages/fp-shared.js");
+  worker.port.onmessage = (event) => resolve(event.data);
+  worker.port.start();
+});
+</script>
+</body>
+</html>

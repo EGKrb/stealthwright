@@ -1,27 +1,26 @@
-"""Realistic fingerprints, applied the native way.
+"""Realistic fingerprints, true to the machine, applied the native way.
 
-browserforge (vendored, Apache-2.0) draws a fingerprint from the statistics of real visitors:
-a Chrome on the operating system of this machine, on a desktop. stealthwright applies only what
-Chrome itself lets set, with no script in the page:
+browserforge (vendored, Apache-2.0) draws fingerprints from the statistics of real visitors. Here
+the draw is conditioned on the real browser and machine, read once by a probe: what Chrome cannot
+change without scripts in the page (user agent and client hints, GPU, memory, fonts, and the
+screen of a headed browser) is fixed to its real value, and browserforge draws the rest to go
+with it. stealthwright then applies the drawn values with Chrome's switches and CDP only:
 
-- the screen (size, pixel ratio, work area without the taskbar), and the window's place and
-  size on it: in headless mode only, with --screen-info, --window-position and --window-size.
-  A headed browser keeps the real screen and window.
-- the languages: --lang and --accept-lang (navigator.language(s), Intl, Accept-Language, also
-  in workers).
-- the core count: navigator.hardwareConcurrency, by CDP in pages, frames, workers and service
-  workers.
-
-The user agent, its client hints, the GPU, the memory, the fonts, the codecs and the timezone
-stay those of the real browser and machine: a fingerprint that says otherwise is what detection
-looks for.
+- the screen (size, pixel ratio, work area) in headless mode, with --screen-info; the window's
+  place and size with --window-position and --window-size;
+- the languages: --lang and --accept-lang (navigator.language(s), Intl, Accept-Language, also in
+  workers);
+- the timezone: Emulation.setTimezoneOverride in every context (pages, workers, service and
+  shared workers). By default the machine's; with a proxy, the one of its exit IP;
+- the core count: Emulation.setHardwareConcurrencyOverride in pages, frames and all workers,
+  before their first script.
 
     from stealthwright import fingerprint
     from stealthwright.sync_api import sync_playwright
 
     fp = fingerprint.generate()
     with sync_playwright() as p:
-        browser = p.chromium.launch(**fingerprint.launch_options(fp, headless=True))
+        browser = p.chromium.launch(**fingerprint.launch_options(fp))
 
 Needs the fingerprint extra: pip install stealthwright[fingerprint]
 """
@@ -29,22 +28,99 @@ Needs the fingerprint extra: pip install stealthwright[fingerprint]
 from __future__ import annotations
 
 import dataclasses
+import functools
+import hashlib
+import http.server
 import json
 import os
+import re
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Union
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 try:
-    from ._browserforge.fingerprints import Fingerprint, NavigatorFingerprint, Screen, ScreenFingerprint, VideoCard
+    from ._browserforge.fingerprints import Fingerprint as _Fingerprint
+    from ._browserforge.fingerprints import FingerprintGenerator, NavigatorFingerprint, Screen, ScreenFingerprint, VideoCard
 except ModuleNotFoundError as error:  # pragma: no cover
     if error.name != "apify_fingerprint_datapoints":
         raise
     raise ModuleNotFoundError("stealthwright.fingerprint needs the fingerprint extra: pip install stealthwright[fingerprint]",
                               name=error.name) from error
 
-__all__ = ["Fingerprint", "Screen", "generate", "launch_args", "launch_options", "loads", "host_languages"]
+__all__ = ["Fingerprint", "Location", "Machine", "Screen", "chrome_languages", "generate", "launch_args",
+           "launch_options", "loads", "locate", "machine"]
 
-_generator = None
+PROBE_CACHE_SECONDS = 24 * 3600
+
+# The headers of a navigation typed by the user, in Chrome's order; the values marked None come
+# from the probe, Accept-Language from the fingerprint's languages.
+NAVIGATION_HEADERS: Tuple[Tuple[str, Optional[str]], ...] = (
+    ("sec-ch-ua", None),
+    ("sec-ch-ua-mobile", None),
+    ("sec-ch-ua-platform", None),
+    ("Upgrade-Insecure-Requests", "1"),
+    ("User-Agent", None),
+    ("Accept", None),
+    ("Sec-Fetch-Site", "none"),
+    ("Sec-Fetch-Mode", "navigate"),
+    ("Sec-Fetch-User", "?1"),
+    ("Sec-Fetch-Dest", "document"),
+    ("Accept-Encoding", "gzip, deflate, br, zstd"),
+    ("Accept-Language", None),
+)
+
+# First language of a country, when the IP lookup gives only the country.
+COUNTRY_LANGUAGES = {
+    "AR": "es-AR", "AT": "de-AT", "AU": "en-AU", "BE": "fr-BE", "BR": "pt-BR", "CA": "en-CA", "CH": "de-CH",
+    "CL": "es-CL", "CN": "zh-CN", "CO": "es-CO", "CZ": "cs-CZ", "DE": "de-DE", "DK": "da-DK", "ES": "es-ES",
+    "FI": "fi-FI", "FR": "fr-FR", "GB": "en-GB", "GR": "el-GR", "HK": "zh-HK", "HU": "hu-HU", "ID": "id-ID",
+    "IE": "en-IE", "IL": "he-IL", "IN": "en-IN", "IT": "it-IT", "JP": "ja-JP", "KR": "ko-KR", "MX": "es-MX",
+    "NL": "nl-NL", "NO": "nb-NO", "NZ": "en-NZ", "PH": "en-PH", "PL": "pl-PL", "PT": "pt-PT", "RO": "ro-RO",
+    "RU": "ru-RU", "SE": "sv-SE", "SG": "en-SG", "TH": "th-TH", "TR": "tr-TR", "TW": "zh-TW", "UA": "uk-UA",
+    "US": "en-US", "VN": "vi-VN", "ZA": "en-ZA",
+}
+
+
+@dataclass
+class Fingerprint(_Fingerprint):
+    """browserforge's fingerprint, with the timezone and the mode it was drawn for."""
+
+    timezone: Optional[str] = None
+    headless: Optional[bool] = None
+
+
+@dataclass
+class Location:
+    """Where an IP address is, as an IP lookup service sees it."""
+
+    ip: Optional[str] = None
+    country: Optional[str] = None
+    timezone: Optional[str] = None
+    languages: List[str] = field(default_factory=list)
+
+
+@dataclass
+class Machine:
+    """What the real browser shows on this machine, read by machine()."""
+
+    user_agent: str
+    user_agent_data: Dict[str, Any]
+    platform: str
+    headers: Dict[str, str]
+    device_memory: Optional[float]
+    hardware_concurrency: int
+    webgl_vendor: Optional[str]
+    webgl_renderer: Optional[str]
+    fonts: List[str]
+    timezone: str
+    languages: List[str]
+    max_touch_points: int = 0
+    # The primary screen of a headed browser, in CSS pixels (None where it cannot be read).
+    screen: Optional[Dict[str, Any]] = None
 
 
 def host_os() -> str:
@@ -68,50 +144,389 @@ def chrome_languages(tag: str) -> List[str]:
     return languages
 
 
-def host_languages() -> List[str]:
-    """The languages Chrome announces on this machine by default, from its display language."""
-    tag = None
+def accept_language(languages: Sequence[str]) -> str:
+    """The Accept-Language header Chrome sends for these languages."""
+    return ",".join(language if index == 0 else f"{language};q={max(0.1, 1 - index / 10):.1f}"
+                    for index, language in enumerate(languages))
+
+
+# --- the probe ---------------------------------------------------------------------------------
+
+PROBE_SCRIPT = """async (fonts) => {
+  const hints = await navigator.userAgentData.getHighEntropyValues(
+    ["architecture", "bitness", "model", "platformVersion", "uaFullVersion", "fullVersionList"]);
+  let vendor = null, renderer = null;
+  try {
+    const gl = document.createElement("canvas").getContext("webgl");
+    const info = gl.getExtension("WEBGL_debug_renderer_info");
+    vendor = gl.getParameter(info.UNMASKED_VENDOR_WEBGL);
+    renderer = gl.getParameter(info.UNMASKED_RENDERER_WEBGL);
+  } catch (e) {}
+  const context = document.createElement("canvas").getContext("2d");
+  const text = "mmmmmmmmmmlli1WwQq@#";
+  const width = (font) => { context.font = `72px ${font}`; return context.measureText(text).width; };
+  const bases = ["monospace", "sans-serif", "serif"];
+  const baseWidths = bases.map(width);
+  const installed = fonts.filter((font) => bases.some((base, i) => width(`'${font}', ${base}`) !== baseWidths[i]));
+  return {
+    userAgent: navigator.userAgent, hints, platform: navigator.platform, deviceMemory: navigator.deviceMemory ?? null,
+    hardwareConcurrency: navigator.hardwareConcurrency, maxTouchPoints: navigator.maxTouchPoints, vendor, renderer,
+    fonts: installed, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, languages: navigator.languages,
+  };
+}"""
+
+
+def _parse(value: str) -> Any:
+    if value == "*MISSING_VALUE*":
+        return None
+    if isinstance(value, str) and value.startswith("*STRINGIFIED*"):
+        return json.loads(value[len("*STRINGIFIED*"):])
+    return value
+
+
+def _network():
+    return FingerprintGenerator.fingerprint_generator_network
+
+
+@functools.lru_cache(maxsize=None)
+def _candidate_fonts() -> Tuple[str, ...]:
+    fonts = set()
+    for value in _network().nodes_by_name["fonts"].possible_values:
+        fonts.update(_parse(value) or [])
+    return tuple(sorted(fonts))
+
+
+def _in_thread(function):
+    """Runs function in its own thread: the sync API cannot run inside an asyncio loop."""
+    outcome: Dict[str, Any] = {}
+
+    def target():
+        try:
+            outcome["value"] = function()
+        except BaseException as error:  # noqa: BLE001
+            outcome["error"] = error
+
+    thread = threading.Thread(target=target, name="stealthwright-probe", daemon=True)
+    thread.start()
+    thread.join()
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
+class _HeaderRecorder(http.server.BaseHTTPRequestHandler):
+    headers_seen: List[Tuple[str, str]] = []
+
+    def do_GET(self):  # noqa: N802
+        if self.path == "/":  # not the favicon's
+            type(self).headers_seen = list(self.headers.items())
+        body = b"<!DOCTYPE html><title>probe</title>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def _probe(channel: Optional[str], executable_path: Optional[str]) -> Dict[str, Any]:
+    from .sync_api import sync_playwright
+
+    recorder = type("Recorder", (_HeaderRecorder,), {})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), recorder)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with sync_playwright() as p:
+            launch: Dict[str, Any] = {"headless": True}
+            if channel:
+                launch["channel"] = channel
+            if executable_path:
+                launch["executable_path"] = executable_path
+            browser = p.chromium.launch(**launch)
+            try:
+                page = browser.new_page()
+                page.goto(f"http://localhost:{server.server_address[1]}/")
+                values = page.evaluate(PROBE_SCRIPT, list(_candidate_fonts()))
+                values["version"] = browser.version
+            finally:
+                browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+    values["headers"] = {name: value for name, value in recorder.headers_seen
+                         if name.lower() in ("sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "user-agent", "accept")}
+    return values
+
+
+def _windows_screen() -> Optional[Dict[str, Any]]:
+    import ctypes
+    from ctypes import wintypes
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                    ("dwFlags", wintypes.DWORD)]
+
+    user32, gdi32 = ctypes.windll.user32, ctypes.windll.gdi32
+    user32.MonitorFromPoint.restype = wintypes.HMONITOR
+    user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+    monitor = user32.MonitorFromPoint(wintypes.POINT(0, 0), 1)  # MONITOR_DEFAULTTOPRIMARY
+    info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+    if not monitor or not user32.GetMonitorInfoW(wintypes.HMONITOR(monitor), ctypes.byref(info)):
+        return None
+    scale = ctypes.c_int(0)
+    try:
+        ctypes.windll.shcore.GetScaleFactorForMonitor(wintypes.HMONITOR(monitor), ctypes.byref(scale))
+    except OSError:
+        pass
+    ratio = (scale.value or 100) / 100
+    dc = user32.GetDC(0)
+    physical_width, physical_height = gdi32.GetDeviceCaps(dc, 118), gdi32.GetDeviceCaps(dc, 117)  # DESKTOPHORZRES/VERTRES
+    user32.ReleaseDC(0, dc)
+    monitor_rect, work = info.rcMonitor, info.rcWork
+    width, height = round(physical_width / ratio), round(physical_height / ratio)
+    # The rectangles are in the units of this process (physical or scaled): brought to CSS pixels.
+    unit = width / max(1, monitor_rect.right - monitor_rect.left)
+    return {
+        "width": width, "height": height, "devicePixelRatio": ratio,
+        "availLeft": round((work.left - monitor_rect.left) * unit), "availTop": round((work.top - monitor_rect.top) * unit),
+        "availWidth": round((work.right - work.left) * unit), "availHeight": round((work.bottom - work.top) * unit),
+    }
+
+
+def _real_screen() -> Optional[Dict[str, Any]]:
     if sys.platform == "win32":
-        import ctypes
-
-        buffer = ctypes.create_unicode_buffer(85)
-        kernel32 = ctypes.windll.kernel32
-        if kernel32.LCIDToLocaleName(kernel32.GetUserDefaultUILanguage(), buffer, len(buffer), 0):
-            tag = buffer.value
-    else:
-        for variable in ("LC_ALL", "LC_MESSAGES", "LANG"):
-            value = os.environ.get(variable, "").split(".")[0].split("@")[0]
-            if value and value not in ("C", "POSIX"):
-                tag = value
-                break
-    return chrome_languages(tag) if tag else ["en-US", "en"]
+        try:
+            return _windows_screen()
+        except (OSError, AttributeError):
+            return None
+    return None
 
 
-def generate(*, locale: Union[str, Sequence[str], None] = None, screen: Optional[Screen] = None,
-             strict: bool = False) -> Fingerprint:
-    """Draws a fingerprint of Chrome on this machine's operating system, on a desktop.
+def _cache_file(channel: Optional[str], executable_path: Optional[str]) -> Path:
+    key = "|".join([str(channel), str(executable_path), os.environ.get("STEALTHWRIGHT_BUNDLED_CHROMIUM", ""),
+                    sys.platform, str(Path(__file__).stat().st_mtime)])
+    return Path(tempfile.gettempdir()) / "stealthwright" / f"machine-{hashlib.sha1(key.encode()).hexdigest()[:20]}.json"
 
-    locale: the languages to announce, a tag ("de-DE", completed as Chrome does) or a list
-    (taken as is). By default those of this machine, which go with its timezone and usually
-    its IP address.
-    screen: Screen(min_width=..., max_width=..., min_height=..., max_height=...) bounds.
-    strict: raise when the bounds cannot be met instead of loosening them.
+
+_machines: Dict[Tuple[Optional[str], Optional[str]], Machine] = {}
+
+
+def machine(channel: Optional[str] = None, executable_path: Optional[str] = None, *, refresh: bool = False) -> Machine:
+    """What the browser stealthwright would launch shows on this machine.
+
+    Read by launching it once, headless, on a local page (about 2 s), and kept for a day in
+    <temp>/stealthwright/machine-*.json. channel and executable_path as for launch().
     """
-    global _generator
-    if locale is None:
-        languages = host_languages()
-    elif isinstance(locale, str):
-        languages = chrome_languages(locale)
-    else:
-        languages = list(locale)
-    if _generator is None:
-        from ._browserforge.fingerprints import FingerprintGenerator
+    key = (channel, executable_path)
+    if not refresh and key in _machines:
+        return _machines[key]
+    cache = _cache_file(channel, executable_path)
+    values = None
+    if not refresh:
+        try:
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+            if time.time() - cached["time"] < PROBE_CACHE_SECONDS:
+                values = cached["values"]
+        except (OSError, ValueError, KeyError):
+            pass
+    if values is None:
+        values = _in_thread(lambda: _probe(channel, executable_path))
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps({"time": time.time(), "values": values}), encoding="utf-8")
+        except OSError:
+            pass
+    hints = values["hints"]
+    result = Machine(
+        user_agent=values["userAgent"],
+        user_agent_data={
+            "brands": hints.get("brands"), "mobile": hints.get("mobile", False), "platform": hints.get("platform"),
+            "architecture": hints.get("architecture"), "bitness": hints.get("bitness"), "model": hints.get("model", ""),
+            "platformVersion": hints.get("platformVersion"), "uaFullVersion": hints.get("uaFullVersion"),
+            "fullVersionList": hints.get("fullVersionList"),
+        },
+        platform=values["platform"],
+        headers=values["headers"],
+        device_memory=values["deviceMemory"],
+        hardware_concurrency=values["hardwareConcurrency"],
+        webgl_vendor=values["vendor"],
+        webgl_renderer=values["renderer"],
+        fonts=values["fonts"],
+        timezone=values["timezone"],
+        languages=values["languages"],
+        max_touch_points=values.get("maxTouchPoints", 0),
+        screen=_real_screen(),
+    )
+    _machines[key] = result
+    return result
 
-        _generator = FingerprintGenerator()
-    fp = _generator.generate(browser="chrome", os=host_os(), device="desktop", locale=languages,
-                             screen=screen, strict=strict)
-    # browserforge takes them back from its Accept-Language header, with the spaces after the commas.
-    fp.navigator.languages = [language.strip() for language in fp.navigator.languages]
+
+# --- IP location -------------------------------------------------------------------------------
+
+def locate(proxy: Union[str, Dict[str, str], None] = None, *, channel: Optional[str] = None,
+           executable_path: Optional[str] = None, timeout: float = 20) -> Location:
+    """Where the browser's IP address is, through proxy (a launch() proxy, or "http://host:port").
+
+    Asks ipapi.co, then ipinfo.io, from a browser launched like the one to come: the lookup sees
+    the IP the sites will see.
+    """
+    if isinstance(proxy, str):
+        proxy = {"server": proxy}
+
+    def lookup() -> Location:
+        from .sync_api import sync_playwright
+
+        with sync_playwright() as p:
+            launch: Dict[str, Any] = {"headless": True}
+            if channel:
+                launch["channel"] = channel
+            if executable_path:
+                launch["executable_path"] = executable_path
+            if proxy:
+                launch["proxy"] = proxy
+            browser = p.chromium.launch(**launch)
+            try:
+                page = browser.new_page()
+                errors = []
+                for url in ("https://ipapi.co/json/", "https://ipinfo.io/json"):
+                    try:
+                        response = page.goto(url, timeout=timeout * 1000)
+                        data = json.loads(page.inner_text("body")) if response and response.ok else None
+                    except Exception as error:  # noqa: BLE001
+                        errors.append(f"{url}: {error}")
+                        continue
+                    if not data or data.get("error") or not data.get("timezone"):
+                        errors.append(f"{url}: {data}")
+                        continue
+                    country = data.get("country_code") or data.get("country")
+                    languages = [tag.strip() for tag in (data.get("languages") or "").split(",") if tag.strip()]
+                    primary = next((tag for tag in languages if "-" in tag), None) or COUNTRY_LANGUAGES.get(country or "")
+                    return Location(ip=data.get("ip"), country=country, timezone=data["timezone"],
+                                    languages=chrome_languages(primary) if primary else [])
+                raise RuntimeError("IP lookup failed: " + "; ".join(errors))
+            finally:
+                browser.close()
+
+    return _in_thread(lookup)
+
+
+# --- the draw ----------------------------------------------------------------------------------
+
+def _closest_user_agent(real: str) -> Optional[str]:
+    """The user agent of the network closest to the real one: same platform, nearest Chrome."""
+    match = re.match(r"^(Mozilla/5\.0 \([^)]*\)) AppleWebKit/537\.36 \(KHTML, like Gecko\) Chrome/(\d+)\.", real)
+    if not match:
+        return None
+    prefix, major = match.group(1), int(match.group(2))
+    pattern = re.compile(re.escape(prefix) + r" AppleWebKit/537\.36 \(KHTML, like Gecko\) Chrome/(\d+)\.0\.0\.0 Safari/537\.36$")
+    candidates = []
+    for value in _network().nodes_by_name["userAgent"].possible_values:
+        found = pattern.match(value)
+        if found:
+            candidates.append((abs(int(found.group(1)) - major), -int(found.group(1)), value))
+    return min(candidates)[2] if candidates else None
+
+
+def _screen_values(predicate) -> List[str]:
+    return [value for value in _network().nodes_by_name["screen"].possible_values
+            if isinstance(_parse(value), dict) and predicate(_parse(value))]
+
+
+def _draw(constraints: List[Tuple[str, List[str]]], user_agent: Optional[str]) -> Dict[str, Any]:
+    """A sample that meets as many constraints as possible: the last ones are dropped first."""
+    network = _network()
+    constraints = [(name, values) for name, values in constraints if values]
+    base = {"userAgent": (user_agent,)} if user_agent else {}
+    while True:
+        sample = network.generate_consistent_sample_when_possible({**base, **dict(constraints)})
+        if sample is not None:
+            return sample
+        if constraints:
+            constraints.pop()
+        elif base:
+            base = {}
+        else:  # pragma: no cover
+            raise ValueError("browserforge could not draw a fingerprint")
+
+
+def generate(*, headless: bool = True, locale: Union[str, Sequence[str], None] = None, timezone: Optional[str] = None,
+             proxy: Union[str, Dict[str, str], None] = None, screen: Optional[Screen] = None, strict: bool = False,
+             channel: Optional[str] = None, executable_path: Optional[str] = None) -> Fingerprint:
+    """Draws a fingerprint of the browser stealthwright launches with channel / executable_path.
+
+    The user agent, client hints, headers, GPU, memory and fonts are the real ones; the screen too
+    with headless=False (on Windows). The screen of a headless browser, the window, the core count,
+    the languages and the timezone are drawn or chosen:
+
+    locale: the languages to announce, a tag ("de-DE", completed as Chrome does) or a list (taken
+    as is). timezone: an IANA name ("Europe/Berlin"). By default those of the proxy's exit IP when
+    proxy is given (looked up with locate()), else the machine's.
+    screen: Screen(min_width=..., max_width=..., min_height=..., max_height=...) bounds, headless.
+    strict: raise when the screen bounds cannot be met instead of loosening them.
+    """
+    real = machine(channel, executable_path)
+    location = locate(proxy, channel=channel, executable_path=executable_path) if proxy else None
+    if locale is not None:
+        languages = chrome_languages(locale) if isinstance(locale, str) else list(locale)
+    else:
+        languages = (location.languages if location and location.languages else None) or list(real.languages)
+    timezone = timezone or (location.timezone if location else None) or real.timezone
+
+    constraints: List[Tuple[str, List[str]]] = []
+    real_screen = None if headless else real.screen
+    if real_screen:
+        constraints.append(("screen", _screen_values(lambda s: s.get("width") == real_screen["width"] and s.get("height") == real_screen["height"]
+                                                     and float(s.get("devicePixelRatio") or 1) == real_screen["devicePixelRatio"])
+                            or _screen_values(lambda s: s.get("width") == real_screen["width"] and s.get("height") == real_screen["height"])))
+    elif screen and screen.is_set():
+        values = _screen_values(lambda s: FingerprintGenerator._is_screen_within_constraints("*STRINGIFIED*" + json.dumps(s), screen))
+        if not values and strict:
+            raise ValueError("No screen within the bounds")
+        constraints.append(("screen", values))
+    memory = real.device_memory
+    constraints.append(("deviceMemory", [v for v in _network().nodes_by_name["deviceMemory"].possible_values
+                                         if _parse(v) is not None and memory is not None and float(_parse(v)) == float(memory)]))
+    cards = _network().nodes_by_name["videoCard"].possible_values
+    renderer = real.webgl_renderer or ""
+    vendor_prefix = renderer.split(",")[0] if renderer.startswith("ANGLE (") else renderer
+    constraints.append(("videoCard", [v for v in cards if (_parse(v) or {}).get("renderer") == renderer]
+                        or [v for v in cards if vendor_prefix and str((_parse(v) or {}).get("renderer", "")).startswith(vendor_prefix)]))
+    real_fonts = set(real.fonts)
+    constraints.append(("fonts", [v for v in _network().nodes_by_name["fonts"].possible_values if set(_parse(v) or []) == real_fonts]))
+
+    sample = _draw(constraints, _closest_user_agent(real.user_agent))
+    for name in list(sample):
+        sample[name] = _parse(sample[name])
+    sample["languages"] = languages
+    headers = {}
+    for name, value in NAVIGATION_HEADERS:
+        if name == "Accept-Language":
+            value = accept_language(languages)
+        elif value is None:
+            value = next((v for k, v in real.headers.items() if k.lower() == name.lower()), None)
+        if value is not None:
+            headers[name] = value
+    drawn = FingerprintGenerator._transform_fingerprint(sample, headers, False, False)
+    fp = Fingerprint(**{f.name: getattr(drawn, f.name) for f in dataclasses.fields(_Fingerprint)},
+                     timezone=timezone, headless=headless)
+
+    navigator = fp.navigator
+    navigator.userAgent = real.user_agent
+    navigator.appVersion = real.user_agent.removeprefix("Mozilla/")
+    navigator.userAgentData = real.user_agent_data
+    navigator.platform = real.platform
+    navigator.deviceMemory = real.device_memory
+    navigator.maxTouchPoints = real.max_touch_points
+    fp.videoCard = VideoCard(renderer=real.webgl_renderer, vendor=real.webgl_vendor) if real.webgl_renderer else None
+    fp.fonts = list(real.fonts)
+    if real_screen:
+        s = fp.screen
+        for name, value in real_screen.items():
+            setattr(s, name, value)
+        s.outerWidth = min(int(s.outerWidth or s.availWidth), s.availWidth)
+        s.outerHeight = min(int(s.outerHeight or s.availHeight), s.availHeight)
     return fp
 
 
@@ -127,6 +542,18 @@ def loads(data: Union[str, bytes, Dict[str, Any]]) -> Fingerprint:
     for name in fields - values.keys():
         values[name] = None
     return Fingerprint(**values)
+
+
+# --- applying it -------------------------------------------------------------------------------
+
+def _window_args(screen: ScreenFingerprint) -> List[str]:
+    avail_left, avail_top = int(screen.availLeft or 0), int(screen.availTop or 0)
+    avail_width = int(screen.availWidth or screen.width)
+    avail_height = int(screen.availHeight or screen.height)
+    window_width = min(int(screen.outerWidth or avail_width), avail_width)
+    window_height = min(int(screen.outerHeight or avail_height), avail_height)
+    x = min(max(int(screen.screenX or 0), avail_left), avail_left + avail_width - window_width)
+    return [f"--window-position={x},{avail_top}", f"--window-size={window_width},{window_height}"]
 
 
 def _screen_args(screen: ScreenFingerprint) -> List[str]:
@@ -151,31 +578,40 @@ def _screen_args(screen: ScreenFingerprint) -> List[str]:
     if screen.colorDepth and int(screen.colorDepth) != 24:
         info += f" colorDepth={int(screen.colorDepth)}"
     info += "".join(f" workArea{side}={physical(size)}" for side, size in work_area.items() if size > 0)
-
-    window_width = min(int(screen.outerWidth or avail_width), avail_width)
-    window_height = min(int(screen.outerHeight or avail_height), avail_height)
-    x = min(max(int(screen.screenX or 0), avail_left), avail_left + avail_width - window_width)
-    return [f"--screen-info={{{info}}}", f"--window-position={x},{avail_top}", f"--window-size={window_width},{window_height}"]
+    return [f"--screen-info={{{info}}}"]
 
 
-def launch_args(fp: Fingerprint, *, headless: bool = True) -> List[str]:
-    """The Chrome arguments that apply fp: the screen and window in headless mode only."""
+def launch_args(fp: Fingerprint, *, headless: Optional[bool] = None) -> List[str]:
+    """The Chrome arguments that apply fp. headless defaults to the mode fp was drawn for.
+
+    In headless mode the screen is fp's; in headed mode the real one stays, and only the window
+    takes fp's place and size (with no_viewport=True, the pages follow it).
+    """
+    if headless is None:
+        headless = fp.headless is not False
     navigator = fp.navigator
     languages = [language.strip() for language in navigator.languages or [navigator.language]]
     args = [f"--lang={languages[0]}", f"--accept-lang={','.join(languages)}"]
     if navigator.hardwareConcurrency:
         args.append(f"--stealthwright-hardware-concurrency={int(navigator.hardwareConcurrency)}")
+    if getattr(fp, "timezone", None):
+        args.append(f"--stealthwright-timezone={fp.timezone}")
     if headless:
         args += _screen_args(fp.screen)
+    args += _window_args(fp.screen)
     return args
 
 
-def launch_options(fp: Optional[Fingerprint] = None, *, headless: bool = True, args: Sequence[str] = (),
+def launch_options(fp: Optional[Fingerprint] = None, *, headless: Optional[bool] = None, args: Sequence[str] = (),
                    **options: Any) -> Dict[str, Any]:
     """Options for launch() or launch_persistent_context() that apply fp (a new one by default).
 
-    Arguments in args come after the fingerprint's, and win over them.
+    headless defaults to the mode fp was drawn for. Arguments in args come after the
+    fingerprint's, and win over them.
     """
     if fp is None:
-        fp = generate()
+        fp = generate(headless=headless is not False, channel=options.get("channel"),
+                      executable_path=options.get("executable_path"), proxy=options.get("proxy"))
+    if headless is None:
+        headless = fp.headless is not False
     return {**options, "headless": headless, "args": [*launch_args(fp, headless=headless), *args]}
