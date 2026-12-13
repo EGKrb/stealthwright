@@ -6,6 +6,7 @@ import http.server
 import json
 import os
 import re
+import socket
 import ssl
 import threading
 import time
@@ -17,6 +18,7 @@ from conftest import CHANNEL, HEADLESS
 
 pytest.importorskip("curl_cffi")
 
+from curl_cffi import CurlInfo  # noqa: E402
 from curl_cffi.requests import impersonate as curl_impersonate  # noqa: E402
 
 from stealthwright import http as swhttp  # noqa: E402
@@ -54,7 +56,10 @@ class EchoHandler(http.server.BaseHTTPRequestHandler):
             key = self.command + " " + self.path
             if self.command == "GET" and query.get("etag") and self.headers.get("If-None-Match") == f'"{query["etag"]}"':
                 EchoHandler.hits[key] = EchoHandler.hits.get(key, 0) + 1
-                self._reply(304, b"", [("ETag", f'"{query["etag"]}"'), ("X-Revalidated", "1")])
+                headers = [("ETag", f'"{query["etag"]}"'), ("X-Revalidated", "1")]
+                if "cookie" in query:
+                    headers.append(("Set-Cookie", f"{query['cookie']}=304; Path=/"))
+                self._reply(304, b"", headers)
                 return
             EchoHandler.hits[key] = EchoHandler.hits.get(key, 0) + 1
             headers = [("Content-Type", "application/json"), ("Date", time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime()))]
@@ -63,6 +68,8 @@ class EchoHandler(http.server.BaseHTTPRequestHandler):
                     headers.append((name, query[field]))
             if "etag" in query:
                 headers.append(("ETag", f'"{query["etag"]}"'))
+            if "cookie" in query:
+                headers.append(("Set-Cookie", f"{query['cookie']}=200; Path=/"))
             payload = {"count": EchoHandler.hits[key], "headers": list(self.headers.items())}
             self._reply(200, json.dumps(payload).encode(), headers)
         elif url.path == "/redirect":
@@ -331,7 +338,7 @@ def test_conditional_request_order(context, echo):
     with swhttp.Session(context) as session:
         session.get(url)
         EchoHandler.hits.pop("GET " + url[url.index("/", 8):])
-        session.cache._entries[swhttp._cache_key(url)][0].response.headers["etag"] = '"other"'
+        session.cache._entries[swhttp._cache_key(url)][0].headers["etag"] = '"other"'
         sent = session.get(url).json()  # the changed ETag makes the server answer 200 with the request
     assert names(sent)[-4:] == ["accept-language", "cookie", "if-none-match", "if-modified-since"]
     assert header(sent, "if-none-match") == '"other"'
@@ -383,39 +390,127 @@ def test_alt_svc():
     assert swhttp.parse_alt_svc("clear") is None
     alt = swhttp.AltSvc()
     alt.update("http://a.test/", 'h3=":443"')
-    assert not alt.h3("https://a.test/")  # only from https
+    assert alt.state("https://a.test/") == "tcp"  # only from https
     alt.update("https://a.test/", 'h3=":443"; ma=86400')
-    assert alt.h3("https://a.test/x") and not alt.h3("https://b.test/") and not alt.h3("https://a.test:8443/")
-    alt.update("https://a.test/", 'h3=":8443"')  # another port: unused
-    assert not alt.h3("https://a.test/")
-    alt.update("https://a.test/", 'h3=":443"')
+    assert alt.state("https://a.test/x") == "probe" and alt.state("https://b.test/") == "tcp"
+    alt.working("https://a.test/", 0.05)
+    assert alt.state("https://a.test/") == "h3" and alt.handshake("https://a.test/") == 0.05
+    alt.update("https://a.test/", 'h3=":8443"')  # another endpoint: a new handshake first
+    assert alt.state("https://a.test/") == "probe" and alt.alternative("https://a.test/") == ("a.test", 8443)
     alt.broken("https://a.test/")
-    assert not alt.h3("https://a.test/")
+    assert alt.state("https://a.test/") == "tcp" and not alt.h3("https://a.test/")
     alt.worked("https://a.test/")
     assert alt.h3("https://a.test/")
     alt.update("https://a.test/", "clear")
     assert not alt.h3("https://a.test/")
+
     identity = swhttp.Identity("Mozilla/5.0 Chrome/150.0.0.0", "", "?0", "", "*/*", "en")
     shared = swhttp.AltSvc()
     shared.update("https://a.test/", 'h3=":443"')
-    with swhttp.Session(identity=identity, alt_svc=shared) as session:
-        options, h3 = session._send_options("https://a.test/", {"User-Agent": "x"}, {})
-        assert h3 and options["http_version"] == "v3only"
-        assert not session._send_options("https://b.test/", {}, {})[1]
+    shared.update("https://b.test/", 'h3=":8443"')
+    shared.update("https://c.test/", 'h3="alt.c.test:443"')
+    with swhttp.Session(identity=identity, alt_svc=shared, timeout=30) as session:
+        assert session._route("https://a.test/", {}) == "probe"  # TCP now, QUIC handshake behind
+        shared.working("https://a.test/", 0.05)
+        assert session._route("https://a.test/", {}) == "h3"
+        options = session._send_options("https://a.test/", {"User-Agent": "x"}, {}, "h3")
+        assert options["http_version"] == "v3only" and options["timeout"] == pytest.approx((0.3, 29.7))
+        assert session._route("https://d.test/", {}) == "tcp"
+        assert session._connect_entry("https://a.test/") is None
+        assert session._connect_entry("https://b.test/") == "b.test:443::8443"
+        assert session._connect_entry("https://c.test/") == "c.test:443:alt.c.test:443"
     with swhttp.Session(identity=identity, alt_svc=shared, proxy="http://127.0.0.1:9") as session:
-        assert not session._send_options("https://a.test/", {}, {})[1]  # Chrome: no QUIC behind a proxy
+        assert session._route("https://a.test/", {}) == "tcp"  # Chrome: no QUIC behind a proxy
 
 
 def test_http3_falls_back_to_tcp(context, echo_tls):
-    """An origin announcing h3 without a QUIC server: back to the TCP connection, and left on it."""
+    """h3 announced without a QUIC server: the requests stay on the TCP connection, unblocked,
+    while the background handshake fails; then the origin stays on TCP."""
     url = f"{echo_tls}/cached?k=h3&altsvc=h3%3D%22:{echo_tls.rsplit(':', 1)[1]}%22"
     with swhttp.Session(context, verify=False, cache=False) as session:
         session.get(url)
-        assert session.alt_svc.h3(url)
+        assert session.alt_svc.state(url) == "probe"
+        started = time.monotonic()
         second = session.get(url)
-        assert second.status_code == 200 and second.http_version == 2 and session.quic is not None
-        assert not session.alt_svc.h3(url)
+        assert time.monotonic() - started < 1 and second.http_version == 2
+        session.wait()
+        assert session.alt_svc.state(url) == "tcp" and session.quic
         assert session.get(url).http_version == 2
+
+
+def test_http3_alternative_port(context, echo_tls):
+    """An Alt-Svc on another port: the QUIC handshake goes to that port."""
+    receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    receiver.bind(("127.0.0.1", 0))
+    receiver.settimeout(5)
+    port = receiver.getsockname()[1]
+    url = f"{echo_tls}/cached?k=altport&altsvc=h3%3D%22:{port}%22"
+    with swhttp.Session(context, verify=False, cache=False) as session:
+        session.get(url)
+        assert session.get(url).http_version == 2  # TCP, and the handshake in the background
+        datagram, _ = receiver.recvfrom(65536)
+        receiver.close()  # the next datagrams are refused: the handshake fails
+        session.wait()
+        assert session.alt_svc.state(url) == "tcp"
+    assert datagram[0] & 0xC0 == 0xC0 and len(datagram) >= 1200  # a QUIC Initial, padded as Chrome's
+
+
+def test_stale_while_revalidate(context, echo):
+    url = f"{echo}/cached?k=swr&cc=max-age%3D0,%20stale-while-revalidate%3D60&etag=s1&cookie=bg"
+    with swhttp.Session(context) as session:
+        first = session.get(url)
+        started = time.monotonic()
+        second = session.get(url)
+        assert time.monotonic() - started < 0.5
+        assert second.from_cache and second.stale and second.json() == first.json()
+        session.wait()
+        assert hits(url) == 2  # revalidated behind, with If-None-Match
+        assert {c["name"]: c["value"] for c in context.cookies()}["bg"] == "304"  # its Set-Cookie, too
+        assert session.get(url, cache="no-cache").revalidated
+
+
+def test_disk_cache(context, echo, tmp_path):
+    url = f"{echo}/cached?k=disk&cc=max-age%3D600&etag=d1"
+    with swhttp.Session(context, cache=tmp_path) as session:
+        first = session.get(url)
+    assert len(list(tmp_path.glob("*.json"))) == 1 and len(list(tmp_path.glob("*.body"))) == 1
+    with swhttp.Session(context, cache=str(tmp_path)) as session:  # another run
+        again = session.get(url)
+        assert again.from_cache and again.json() == first.json() and hits(url) == 1
+        assert session.get(url, cache="no-cache").revalidated  # a 304 updates the stored headers
+        session.post(url, data="x")  # and an unsafe request removes the files
+    assert not list(tmp_path.glob("*.json"))
+    cache = swhttp.HttpCache(tmp_path, max_bytes=2000)
+    with swhttp.Session(context, cache=cache) as session:
+        for index in range(5):
+            session.get(f"{echo}/cached?k=evict{index}&cc=max-age%3D600")
+    assert len(cache) < 5 and len(list(tmp_path.glob("*.json"))) == len(cache)
+    cache.clear()
+    assert not list(tmp_path.iterdir())
+
+
+def test_async_background(echo, echo_tls):
+    from stealthwright.async_api import async_playwright
+
+    async def run():
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(channel=CHANNEL, headless=HEADLESS)
+            context = await browser.new_context()
+            async with await swhttp.AsyncSession.create(context, verify=False) as session:
+                swr = f"{echo}/cached?k=aswr&cc=max-age%3D0,%20stale-while-revalidate%3D60&etag=a1"
+                await session.get(swr)
+                stale = (await session.get(swr)).stale
+                h3 = f"{echo_tls}/cached?k=ah3&altsvc=h3%3D%22:{echo_tls.rsplit(':', 1)[1]}%22"
+                await session.get(h3)
+                version = (await session.get(h3)).http_version
+                await session.wait()
+                state = session.alt_svc.state(h3)
+            await browser.close()
+            return stale, hits(swr), version, state
+
+    with concurrent.futures.ThreadPoolExecutor(1) as executor:
+        stale, count, version, state = executor.submit(asyncio.run, run()).result()
+    assert stale and count == 2 and version == 2 and state == "tcp"
 
 
 def test_requests_sent_by_the_browser(context, echo):
@@ -441,7 +536,7 @@ def test_requests_sent_by_the_browser(context, echo):
 
 @pytest.mark.skipif(os.environ.get("STEALTHWRIGHT_TEST_NETWORK") != "1", reason="asks fp.impersonate.pro")
 def test_http3_like_the_browser(context):
-    """HTTP/2 first, then HTTP/3 after Alt-Svc, with the browser's QUIC fingerprint."""
+    """HTTP/2 first, the QUIC handshake behind, then HTTP/3 on it, with the browser's QUIC fingerprint."""
     url = "https://fp.impersonate.pro/api/http3"
     page = context.new_page()
     page.goto(url)
@@ -452,8 +547,12 @@ def test_http3_like_the_browser(context):
         time.sleep(0.3)
     with swhttp.Session(context, cache=False) as session:
         first, second = session.get(url), session.get(url)
-    assert browser["protocol"] == "http3" and first.http_version == 3 and second.http_version == 30
-    data = second.json()
+        session.wait()
+        third = session.get(url)
+        connects = next(iter(session.quic.values())).curl.getinfo(CurlInfo.NUM_CONNECTS)
+    assert browser["protocol"] == "http3" and first.http_version == 3 and second.http_version == 3
+    assert third.http_version == 30 and connects == 0  # on the connection of the background handshake
+    data = third.json()
     assert data["quic"] == browser["quic"]
     assert data["http3"]["perk_hash_normalized"] == browser["http3"]["perk_hash_normalized"]
     assert data["tls"]["ja3n"]["hash"] == browser["tls"]["ja3n"]["hash"]
