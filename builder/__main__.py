@@ -48,6 +48,18 @@ GEOIP2_REQUIRES = [
     'aiohttp>=3.14.1,<4; extra == "geoip2"',
     'maxminddb>=3.3.0,<4; extra == "geoip2"',
 ]
+# stealthwright.apscheduler, APScheduler 4 (vendored, a pre-release), used by stealthwright.schedules:
+# its dependencies, anyio from 4.1 for to_thread.run_sync(abandon_on_cancel=); Python 3.11 and up.
+APSCHEDULER_REQUIRES = [
+    'anyio>=4.1,<5; python_version >= "3.11" and extra == "apscheduler"',
+    'attrs>=22.1; python_version >= "3.11" and extra == "apscheduler"',
+    'tenacity>=8.0,<10.0; python_version >= "3.11" and extra == "apscheduler"',
+    'tzlocal>=3.0; python_version >= "3.11" and extra == "apscheduler"',
+]
+# Its __init__ gives the classes it re-exports its own name, found by the prefix of their modules.
+APSCHEDULER_REPLACE = {
+    "__init__.py": ('.startswith("apscheduler.")', '.startswith("stealthwright.apscheduler.")'),
+}
 # GeoIP2 reads its version from its installed metadata, which a vendored copy has none of.
 GEOIP2_VERSION = "5.4.0"
 # Same for PyrateLimiter (vendored, standard library only: no extra), used by stealthwright.http's
@@ -102,8 +114,8 @@ def add_vendored(package: Path, name: str, module: str,
 
 
 def add_fingerprint(package: Path) -> dict[str, bytes]:
-    """Copies the addons and the vendored browserforge generator, ipinfo, geoip2, pyrate_limiter
-    and huey libraries into the package; returns their licenses."""
+    """Copies the addons and the vendored browserforge generator, ipinfo, geoip2, pyrate_limiter,
+    huey and apscheduler libraries into the package; returns their licenses."""
     for addon in sorted((ROOT / "addons").glob("*.py")):
         shutil.copyfile(addon, package / addon.name)
     licenses = add_vendored(package, "browserforge", "_browserforge")
@@ -116,6 +128,7 @@ def add_fingerprint(package: Path) -> dict[str, bytes]:
     licenses.update(add_vendored(package, "pyrate_limiter", "pyrate_limiter", {"_version.py": (
         "importlib.metadata.version(__package__ or __name__)", repr(PYRATE_LIMITER_VERSION))}))
     licenses.update(add_vendored(package, "huey", "huey", HUEY_REPLACE))
+    licenses.update(add_vendored(package, "apscheduler", "apscheduler", APSCHEDULER_REPLACE))
     return licenses
 
 
@@ -147,8 +160,8 @@ def build(source_wheel: Path, out_dir: Path) -> Path:
         readme = (ROOT / "README.md").read_text(encoding="utf-8") if (ROOT / "README.md").exists() else ""
         wheel = write_wheel(
             package, version, tag,
-            requires=[*(metadata.get_all("Requires-Dist") or []), *FINGERPRINT_REQUIRES, *HTTP_REQUIRES, *IPINFO_REQUIRES, *GEOIP2_REQUIRES],
-            extras=["fingerprint", "http", "ipinfo", "geoip2"],
+            requires=[*(metadata.get_all("Requires-Dist") or []), *FINGERPRINT_REQUIRES, *HTTP_REQUIRES, *IPINFO_REQUIRES, *GEOIP2_REQUIRES, *APSCHEDULER_REQUIRES],
+            extras=["fingerprint", "http", "ipinfo", "geoip2", "apscheduler"],
             requires_python=metadata.get("Requires-Python", ">=3.9"),
             licenses=licenses, readme=readme, out_dir=out_dir,
         )

@@ -31,6 +31,7 @@ pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[fingerprint]"  # a
 pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[http]"         # avec stealthwright.http (curl_cffi, brotli, zstandard)
 pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[ipinfo]"       # avec stealthwright.ipinfo (requests, cachetools, aiohttp)
 pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[geoip2]"       # avec stealthwright.geoip2 (requests, aiohttp, maxminddb)
+pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[apscheduler]"  # avec stealthwright.apscheduler (anyio, attrs, tenacity, tzlocal ; Python 3.11+)
 stealthwright install chrome                          # ou: chromium
 ```
 
@@ -279,6 +280,41 @@ cœur n'utilise que la bibliothèque standard : il est toujours là, sans extra.
 `CySqliteHuey`, les statistiques et `contrib.mini` demandent `redis`, `psycopg`, `cysqlite`, `peewee`
 et `gevent`, à installer soi-même. Pour Django, l'application est `stealthwright.huey.contrib.djhuey`.
 
+## Planification de tâches navigateur (APScheduler)
+
+`stealthwright.schedules.BrowserJobExecutor` fait tourner des tâches de navigateur planifiées par
+[APScheduler](https://github.com/agronholm/apscheduler) 4 (MIT, Alex Grönholm), copié dans la roue sous
+le nom `stealthwright.apscheduler` (extra `apscheduler`, Python 3.11+). APScheduler déclenche les tâches
+par cron, intervalle, date ou intervalle calendaire. Il les garde en mémoire ou dans une base
+(SQLAlchemy, MongoDB), partagée entre plusieurs schedulers.
+
+**APScheduler 4 est une pré-version** (`4.0.0a6.post59`) : son auteur prévient que son API peut encore
+changer sans chemin de migration, et déconseille de l'utiliser en production.
+
+```py
+from stealthwright.apscheduler import Scheduler
+from stealthwright.apscheduler.triggers.cron import CronTrigger
+from stealthwright.schedules import BrowserJobExecutor
+
+def title(page, url):                     # une fonction de module, qu'APScheduler désigne par son nom
+    page.goto(url)
+    return page.title()
+
+with Scheduler() as scheduler:
+    scheduler.job_executors["browser"] = BrowserJobExecutor(launch={"channel": "chrome"}, workers=2)
+    scheduler.add_schedule(title, CronTrigger.from_crontab("*/15 * * * *"),
+                           args=["https://example.com/"], job_executor="browser")
+    scheduler.run_until_stopped()
+```
+
+La fonction reçoit une page neuve, avant ses propres arguments, dans un contexte neuf (`new_context=`)
+fermé après elle. `workers` dit combien de tâches tournent à la fois, chacune avec son navigateur
+(`browser_type`, `launch=`). Le pool de threads d'APScheduler laisse partir ses threads inactifs, ce
+qui abandonnerait leurs navigateurs (l'API synchrone est liée à son thread). L'exécuteur a donc ses
+propres threads : ils vivent autant que le scheduler, lancent leur navigateur à leur première tâche
+et le ferment à l'arrêt du scheduler. Les variables de contexte de la tâche (`current_job`) suivent la
+tâche dans son thread, et ses exceptions sont rendues à APScheduler.
+
 ## Firefox et WebKit
 
 `p.firefox` et `p.webkit` sont patchés aussi ; la page de détection (`tests/pages/detect.html`) ne
@@ -455,7 +491,7 @@ promesse renvoyée se résout normalement.
 
 ```sh
 uv venv .venv-test
-uv pip install --python .venv-test pytest pytest-timeout playwright==1.66.0 apify_fingerprint_datapoints curl_cffi "requests[socks]" cachetools aiohttp maxminddb dist/stealthwright-*.whl
+uv pip install --python .venv-test pytest pytest-timeout playwright==1.66.0 apify_fingerprint_datapoints curl_cffi "requests[socks]" cachetools aiohttp maxminddb anyio attrs tenacity tzlocal dist/stealthwright-*.whl
 .venv-test/Scripts/python -m pytest          # STEALTHWRIGHT_TEST_HEADED=1 pour voir le navigateur
 ```
 
@@ -546,6 +582,13 @@ qu'en HTTPS, comme en vrai, le client ouvre un tunnel `CONNECT` vers `geolite.in
 avec ses identifiants. Avec `STEALTHWRIGHT_TEST_NETWORK=1`, `MAXMIND_ACCOUNT_ID` et
 `MAXMIND_LICENSE_KEY`, une vraie recherche.
 
+`tests/test_apscheduler.py` vérifie que `stealthwright.apscheduler` est bien APScheduler (licence,
+`py.typed`, modules qui s'importent entre eux dans `stealthwright`, classes réexportées sous son nom),
+puis `BrowserJobExecutor` sur un vrai scheduler. Il vérifie `run_job`, puis des tâches sur deux threads
+à la fois avec un navigateur par thread, un contexte neuf par tâche, `current_job` et une exception
+rendue à la tâche. Il vérifie aussi une planification par intervalle, et les navigateurs fermés à la
+sortie du scheduler. Il est sauté sous Python 3.10.
+
 `tests/test_huey.py` vérifie que `stealthwright.huey` est bien huey (version, licence, modules qui
 s'importent entre eux dans `stealthwright`, gabarits présents, chaînes de l'application Django
 réécrites, tâche simple), puis `browser_task` : en mode immédiat, un contexte neuf par tâche et un
@@ -623,4 +666,7 @@ aiohttp, maxminddb) viennent de l'extra `geoip2`. Et pour PyrateLimiter (MIT, vu
 modification dans `vendor/pyrate_limiter` (commit `8caa30d`, après la version 4.6.0, voir
 `VENDORED.md`) et livré en `stealthwright.pyrate_limiter`, sans dépendance. Et pour huey (MIT, Charles Leifer), copié
 sans modification dans `vendor/huey` (version 3.5.5, voir `VENDORED.md`) et livré en
-`stealthwright.huey`, sans dépendance.
+`stealthwright.huey`, sans dépendance. Et pour APScheduler 4 (MIT, Alex Grönholm), copié
+sans modification dans `vendor/apscheduler` (pré-version `4.0.0a6.post59`, voir `VENDORED.md`) et
+livré en `stealthwright.apscheduler` ; ses dépendances (anyio, attrs, tenacity, tzlocal) viennent de
+l'extra `apscheduler`.
