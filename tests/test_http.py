@@ -2,6 +2,7 @@
 
 import asyncio
 import concurrent.futures
+import gzip
 import http.server
 import json
 import os
@@ -18,7 +19,6 @@ from conftest import CHANNEL, HEADLESS
 
 pytest.importorskip("curl_cffi")
 
-from curl_cffi import CurlInfo  # noqa: E402
 from curl_cffi.requests import impersonate as curl_impersonate  # noqa: E402
 
 from stealthwright import http as swhttp  # noqa: E402
@@ -26,7 +26,8 @@ from stealthwright import http as swhttp  # noqa: E402
 
 class EchoHandler(http.server.BaseHTTPRequestHandler):
     """/echo: the request as JSON; /set, /delete: cookies; /redirect: a redirect; /page: HTML;
-    /cached: the request and a count, with ?cc= Cache-Control, ?etag=, ?modified=, ?vary=, ?altsvc=."""
+    /cached: the request and a count, with ?cc= Cache-Control, ?etag=, ?modified=, ?vary=, ?altsvc=,
+    ?pad= random padding characters, ?gzip=1 gzip encoding."""
 
     protocol_version = "HTTP/1.1"
     hits = {}
@@ -71,7 +72,13 @@ class EchoHandler(http.server.BaseHTTPRequestHandler):
             if "cookie" in query:
                 headers.append(("Set-Cookie", f"{query['cookie']}=200; Path=/"))
             payload = {"count": EchoHandler.hits[key], "headers": list(self.headers.items())}
-            self._reply(200, json.dumps(payload).encode(), headers)
+            if "pad" in query:
+                payload["pad"] = os.urandom(int(query["pad"]) // 2 + 1).hex()[:int(query["pad"])]
+            body = json.dumps(payload).encode()
+            if query.get("gzip") == "1":
+                body = gzip.compress(body)
+                headers.append(("Content-Encoding", "gzip"))
+            self._reply(200, body, headers)
         elif url.path == "/redirect":
             headers = [("Location", query["to"])]
             if "cookie" in query:
@@ -338,7 +345,7 @@ def test_conditional_request_order(context, echo):
     with swhttp.Session(context) as session:
         session.get(url)
         EchoHandler.hits.pop("GET " + url[url.index("/", 8):])
-        session.cache._entries[swhttp._cache_key(url)][0].headers["etag"] = '"other"'
+        session.cache._entries[session.cache.key(url)][0].headers["etag"] = '"other"'
         sent = session.get(url).json()  # the changed ETag makes the server answer 200 with the request
     assert names(sent)[-4:] == ["accept-language", "cookie", "if-none-match", "if-modified-since"]
     assert header(sent, "if-none-match") == '"other"'
@@ -414,7 +421,8 @@ def test_alt_svc():
         shared.working("https://a.test/", 0.05)
         assert session._route("https://a.test/", {}) == "h3"
         options = session._send_options("https://a.test/", {"User-Agent": "x"}, {}, "h3")
-        assert options["http_version"] == "v3only" and options["timeout"] == pytest.approx((0.3, 29.7))
+        assert options["http_version"] == "v3only" and options["timeout"] == pytest.approx((2.0, 28.0))
+        assert session._tcp_delay("https://a.test/") == pytest.approx(0.075)
         assert session._route("https://d.test/", {}) == "tcp"
         assert session._connect_entry("https://a.test/") is None
         assert session._connect_entry("https://b.test/") == "b.test:443::8443"
@@ -455,6 +463,25 @@ def test_http3_alternative_port(context, echo_tls):
     assert datagram[0] & 0xC0 == 0xC0 and len(datagram) >= 1200  # a QUIC Initial, padded as Chrome's
 
 
+def test_quic_and_tcp_race(context, echo_tls):
+    """QUIC worked, then its datagrams go unanswered: the TCP connection, started 1.5 handshake
+    times later, carries the request; the QUIC handshake does not hold it."""
+    silent = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)  # receives, never answers
+    silent.bind(("127.0.0.1", 0))
+    url = f"{echo_tls}/cached?k=race&altsvc=h3%3D%22:{silent.getsockname()[1]}%22"
+    try:
+        with swhttp.Session(context, verify=False, cache=False) as session:
+            session.get(url)
+            session.alt_svc.working(url, 0.05)  # as after a handshake of 50 ms
+            started = time.monotonic()
+            response = session.get(url)
+            elapsed = time.monotonic() - started
+            assert response.http_version == 2 and 0.07 < elapsed < 1
+            assert session.alt_svc.state(url) == "h3"  # QUIC is still trying, in the background
+    finally:
+        silent.close()
+
+
 def test_stale_while_revalidate(context, echo):
     url = f"{echo}/cached?k=swr&cc=max-age%3D0,%20stale-while-revalidate%3D60&etag=s1&cookie=bg"
     with swhttp.Session(context) as session:
@@ -469,24 +496,216 @@ def test_stale_while_revalidate(context, echo):
         assert session.get(url, cache="no-cache").revalidated
 
 
-def test_disk_cache(context, echo, tmp_path):
-    url = f"{echo}/cached?k=disk&cc=max-age%3D600&etag=d1"
+def check_blockfile(directory):
+    """The invariants Chrome checks in a block-file cache: entries reachable from the index, each
+    once, with a valid hash, in exactly one eviction list whose links and counters hold, and
+    the blocks in use marked in the allocation maps (and no other)."""
+    from stealthwright import chrome_cache as cc
+
+    used = {}
+
+    def mark(address):
+        if address & 0x80000000 and cc._file_type(address) != cc.EXTERNAL:
+            for block in range(cc._start(address), cc._start(address) + cc._blocks(address)):
+                key = (cc._file_number(address), block)
+                assert key not in used, f"block used twice: {key}"
+                used[key] = address
+
+    with cc.BlockfileCache(str(directory))._open(False) as op:
+        mark(op.field(24, "<I"))  # Chrome's statistics
+        entries = {}
+        for bucket in range(op.table_len):
+            address = op.table(bucket)
+            while address:
+                entry = op.entry(address)
+                assert entry.valid() and entry.hash == cc.persistent_hash(op.key(entry))
+                assert op.bucket(entry.hash) == bucket and address not in entries
+                entries[address] = entry
+                mark(address)
+                mark(entry.rankings_node)
+                mark(entry.long_key)
+                for index in range(4):
+                    mark(entry.data_addr[index])
+                    size = entry.data_size[index]
+                    if entry.data_addr[index]:
+                        assert (size > cc.MAX_BLOCK_SIZE) == (cc._file_type(entry.data_addr[index]) == cc.EXTERNAL)
+                address = entry.next
+        assert op.field(8) == len(entries)
+        assert op.field(48, "<q") == sum(e.key_length + sum(e.data_size) for e in entries.values())
+        listed = set()
+        for list_id in range(5):
+            head, tail, size = op.lru("heads", list_id), op.lru("tails", list_id), op.lru("sizes", list_id)
+            count, address, previous = 0, head, head
+            while address:
+                node = op.node(address)
+                assert node.prev == previous and node.contents in entries
+                assert node.valid() and not node.dirty
+                assert cc._list_for(entries[node.contents].reuse_count, entries[node.contents].state) == list_id
+                listed.add(node.contents)
+                count += 1
+                if node.next == address:
+                    assert address == tail
+                    break
+                previous, address = address, node.next
+            assert count == size, (list_id, count, size)
+        assert listed == set(entries)
+        for number in range(256):
+            path = directory / f"data_{number}"
+            if not path.exists():
+                continue
+            file = op.block_file(number)
+            for block in range(file.max_entries):
+                in_map = bool(file.map_word(block // 32) >> (block % 32) & 1)
+                assert in_map == ((number, block) in used), (number, block)
+            empty = [file.field(24 + 4 * i) for i in range(4)]
+            file.fix_counters()
+            assert empty == [file.field(24 + 4 * i) for i in range(4)]
+    return len(entries)
+
+
+@pytest.mark.parametrize("kind", ["blockfile", "simple"])
+def test_disk_cache(context, echo, tmp_path, kind):
+    """The disk cache is in Chrome's format, block files or simple, with Chrome's keys."""
+    from stealthwright import chrome_cache
+
+    chrome_cache.open_cache(str(tmp_path), kind)
+    url = f"{echo}/cached?k=disk-{kind}&cc=max-age%3D600&etag=d1"
     with swhttp.Session(context, cache=tmp_path) as session:
+        assert session.cache.disk.format == kind and session.cache.writable
         first = session.get(url)
-    assert len(list(tmp_path.glob("*.json"))) == 1 and len(list(tmp_path.glob("*.body"))) == 1
+    key = swhttp.HttpCache.key(url)
+    assert key == f"1/0/_dk_http://127.0.0.1 http://127.0.0.1 {url}"
+    disk = chrome_cache.open_cache(str(tmp_path))
+    assert disk.keys() == [key]
+    stored = disk.get(key)
+    assert stored.status == 200 and stored.body == first.content and stored.alpn == "http/1.1"
+    assert ("etag", '"d1"') in [(name.lower(), value) for name, value in stored.headers]
     with swhttp.Session(context, cache=str(tmp_path)) as session:  # another run
         again = session.get(url)
         assert again.from_cache and again.json() == first.json() and hits(url) == 1
-        assert session.get(url, cache="no-cache").revalidated  # a 304 updates the stored headers
-        session.post(url, data="x")  # and an unsafe request removes the files
-    assert not list(tmp_path.glob("*.json"))
-    cache = swhttp.HttpCache(tmp_path, max_bytes=2000)
+        assert session.get(url, cache="no-cache").revalidated  # a 304 rewrites the entry
+        assert disk.get(key).status == 200
+        page = f"{echo}/page"
+        other = "https://other.example/"
+        fetched = session.get(url, mode="fetch", referer=page)  # the partition of its page: the same here
+        assert fetched.from_cache
+        session.get(url, mode="fetch", referer=other)  # another site's partition: not shared
+        assert hits(url) == 3 and swhttp.HttpCache.key(url, ("https://other.example",) * 2 + (False,)) in disk.keys()
+        cross = session.get(url, referer=other)  # a navigation from another site has its own key
+        assert not cross.from_cache and any(k.startswith("1/0/_dk_cn_http://127.0.0.1 ") for k in disk.keys())
+        session.post(url, data="x")  # an unsafe request removes the entry
+        assert key not in disk.keys()
+    if kind == "blockfile":
+        check_blockfile(tmp_path)
+    # bodies over 16 KB (files of their own), long keys (on several blocks, or apart), Vary
+    cache = swhttp.HttpCache(tmp_path)
     with swhttp.Session(context, cache=cache) as session:
-        for index in range(5):
-            session.get(f"{echo}/cached?k=evict{index}&cc=max-age%3D600")
-    assert len(cache) < 5 and len(list(tmp_path.glob("*.json"))) == len(cache)
+        urls = [f"{echo}/cached?k=size{index}-{kind}&cc=max-age%3D600&pad={pad}&q={'x' * length}"
+                for index, (pad, length) in enumerate([(10, 0), (900, 100), (3000, 300), (20000, 600), (100, 1000),
+                                                       (40000, 2000)])]
+        bodies = [session.get(u).content for u in urls]
+        vary = f"{echo}/cached?k=vary-{kind}&cc=max-age%3D600&vary=X-Test"
+        session.get(vary, headers={"X-Test": "a"})
+    with swhttp.Session(context, cache=str(tmp_path)) as session:
+        assert [session.get(u).content for u in urls] == bodies and all(hits(u) == 1 for u in urls)
+        assert session.get(vary, headers={"X-Test": "a"}).from_cache
+        assert not session.get(vary, headers={"X-Test": "b"}).from_cache
+        assert len(session.cache) == len(urls) + 3
+        if kind == "blockfile":
+            assert any(name.startswith("f_") for name in os.listdir(tmp_path))
+            assert check_blockfile(tmp_path) == len(urls) + 3
+        for u in urls[::2]:
+            session.post(u, data="x")
+        if kind == "blockfile":
+            assert check_blockfile(tmp_path) == len(urls) // 2 + 3
     cache.clear()
-    assert not list(tmp_path.iterdir())
+    assert len(cache) == 0 and chrome_cache.open_cache(str(tmp_path)).format == kind
+
+
+def test_cache_shared_with_chrome(stealth, echo, tmp_path):
+    """The cache of a Chrome profile: what the browser cached is served by the session and what
+    the session cached is served by the browser."""
+    profile = tmp_path / "profile"
+    page_url = f"{echo}/page"
+    by_browser = f"{echo}/cached?k=chrome-browser&cc=max-age%3D600&gzip=1&pad=40000"
+    by_browser_small = f"{echo}/cached?k=chrome-browser-small&cc=max-age%3D600&gzip=1&pad=300"
+    by_session = f"{echo}/cached?k=chrome-session&cc=max-age%3D600&pad=3000"
+    by_session_big = f"{echo}/cached?k=chrome-session-big&cc=max-age%3D600&pad=30000"
+    fetch = "u => fetch(u).then(r => r.json())"
+
+    def launch():
+        context = stealth.browser_type.launch_persistent_context(str(profile), channel=CHANNEL, headless=HEADLESS)
+        page = context.pages[0] if context.pages else context.new_page()
+        page.goto(page_url)
+        return context, page
+
+    context, page = launch()
+    from_browser = [page.evaluate(fetch, u) for u in (by_browser, by_browser_small)]
+    with swhttp.Session(context, cache=swhttp.HttpCache.for_profile(profile)) as session:
+        identity = session.identity
+        assert not session.cache.writable  # the browser has it open: read only
+    context.close()
+
+    cache = swhttp.HttpCache.for_profile(profile)
+    assert cache.writable and cache.disk.format == ("blockfile" if os.name == "nt" else "simple")
+    with swhttp.Session(identity=identity, cache=cache) as session:
+        for u, body in zip((by_browser, by_browser_small), from_browser):
+            response = session.get(u, mode="fetch", referer=page_url)
+            assert response.from_cache and response.json() == body and hits(u) == 1
+        mine = [session.get(u, mode="fetch", referer=page_url).json() for u in (by_session, by_session_big)]
+    if cache.disk.format == "blockfile":
+        check_blockfile(profile / "Default" / "Cache" / "Cache_Data")
+
+    context, page = launch()
+    try:
+        assert [page.evaluate(fetch, u) for u in (by_session, by_session_big)] == mine
+        assert hits(by_session) == 1 and hits(by_session_big) == 1  # from the session's entries
+        assert page.evaluate(fetch, by_browser) == from_browser[0] and hits(by_browser) == 1
+    finally:
+        context.close()
+
+
+@pytest.mark.skipif(os.environ.get("STEALTHWRIGHT_TEST_NETWORK") != "1", reason="asks example.com and cdn.jsdelivr.net")
+def test_cache_shared_with_chrome_https(stealth, tmp_path):
+    """The same over HTTPS, with Vary: Accept-Encoding and Brotli bodies: Chrome serves the
+    session's entry from its disk cache (DevTools says fromDiskCache), and the session Chrome's."""
+    profile = tmp_path / "profile"
+    page_url = "https://example.com/"
+    by_browser = "https://cdn.jsdelivr.net/npm/jquery@3.7.0/dist/jquery.min.js"
+    by_session = "https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js"
+    fetch = "u => fetch(u).then(r => r.text())"
+
+    def launch():
+        context = stealth.browser_type.launch_persistent_context(str(profile), channel=CHANNEL, headless=HEADLESS)
+        page = context.pages[0] if context.pages else context.new_page()
+        page.goto(page_url)
+        cdp = context.new_cdp_session(page)
+        cdp.send("Network.enable")
+        seen = {}
+        cdp.on("Network.responseReceived",
+               lambda event: seen.__setitem__(event["response"]["url"], event["response"].get("fromDiskCache")))
+        return context, page, seen
+
+    context, page, seen = launch()
+    text = page.evaluate(fetch, by_browser)
+    assert seen.get(by_browser) is False
+    with swhttp.Session(context) as session:
+        identity = session.identity
+    context.close()
+
+    with swhttp.Session(identity=identity, cache=swhttp.HttpCache.for_profile(profile)) as session:
+        stored = session.cache.disk.get(swhttp.HttpCache.key(by_browser, ("https://example.com",) * 2 + (False,)))
+        assert dict((k.lower(), v) for k, v in stored.headers)["content-encoding"] == "br" and stored.vary
+        response = session.get(by_browser, mode="fetch", referer=page_url)
+        assert response.from_cache and response.text == text
+        mine = session.get(by_session, mode="fetch", referer=page_url)
+        assert not mine.from_cache and "jQuery v3.7.1" in mine.text
+
+    context, page, seen = launch()
+    try:
+        assert page.evaluate(fetch, by_session) == mine.text and seen[by_session] is True
+    finally:
+        context.close()
 
 
 def test_async_background(echo, echo_tls):
@@ -505,12 +724,22 @@ def test_async_background(echo, echo_tls):
                 version = (await session.get(h3)).http_version
                 await session.wait()
                 state = session.alt_svc.state(h3)
+                silent = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                silent.bind(("127.0.0.1", 0))
+                race = f"{echo_tls}/cached?k=arace&altsvc=h3%3D%22:{silent.getsockname()[1]}%22"
+                await session.get(race)
+                session.alt_svc.working(race, 0.05)
+                started = time.monotonic()
+                raced = (await session.get(race)).http_version
+                elapsed = time.monotonic() - started
+            silent.close()
             await browser.close()
-            return stale, hits(swr), version, state
+            return stale, hits(swr), version, state, raced, elapsed
 
     with concurrent.futures.ThreadPoolExecutor(1) as executor:
-        stale, count, version, state = executor.submit(asyncio.run, run()).result()
+        stale, count, version, state, raced, elapsed = executor.submit(asyncio.run, run()).result()
     assert stale and count == 2 and version == 2 and state == "tcp"
+    assert raced == 2 and elapsed < 1
 
 
 def test_requests_sent_by_the_browser(context, echo):
@@ -549,9 +778,14 @@ def test_http3_like_the_browser(context):
         first, second = session.get(url), session.get(url)
         session.wait()
         third = session.get(url)
-        connects = next(iter(session.quic.values())).curl.getinfo(CurlInfo.NUM_CONNECTS)
+        for quic in session.quic.values():  # the QUIC connection closes: a new race, QUIC wins it
+            quic.curl.close()
+        session.quic.clear()
+        started = time.monotonic()
+        fourth = session.get(url)
+        elapsed = time.monotonic() - started
     assert browser["protocol"] == "http3" and first.http_version == 3 and second.http_version == 3
-    assert third.http_version == 30 and connects == 0  # on the connection of the background handshake
+    assert third.http_version == 30 and fourth.http_version == 30 and elapsed < 2
     data = third.json()
     assert data["quic"] == browser["quic"]
     assert data["http3"]["perk_hash_normalized"] == browser["http3"]["perk_hash_normalized"]

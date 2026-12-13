@@ -11,9 +11,11 @@ curl_cffi (MIT, lexiforest) sends requests with the TLS and HTTP/2 fingerprint o
 - the cookies of the browser context, both ways: a cookie the browser got (a Cloudflare
   cf_clearance, a session) goes with the requests, and one the requests get is in the browser;
 - redirects followed as Chrome does (method, cookies at each hop);
-- an HTTP cache like Chrome's (RFC 9111, private), in memory or on disk: fresh responses served
-  from it, stale ones revalidated with If-None-Match / If-Modified-Since, or served and
-  revalidated in the background within stale-while-revalidate, fetch()'s cache modes;
+- an HTTP cache like Chrome's (RFC 9111, private, Chrome's keys), in memory or on disk in
+  Chrome's own format, so that it can be the cache of a Chrome profile (stealthwright.chrome_cache):
+  fresh responses served from it, stale ones revalidated with If-None-Match / If-Modified-Since,
+  or served and revalidated in the background within stale-while-revalidate, fetch()'s cache
+  modes;
 - HTTP/3 as Chrome uses it: HTTP/2 first; for an origin that announced h3 in Alt-Svc (on its
   port or another), a QUIC handshake in the background while requests stay on the open
   connection, then QUIC, with Chrome's QUIC fingerprint; TCP while QUIC fails;
@@ -34,7 +36,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
 import json as jsonlib
 import os
 import re
@@ -47,6 +48,8 @@ from datetime import timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import quote, urlencode, urljoin, urlsplit
+
+from . import chrome_cache
 
 try:
     from curl_cffi import Curl
@@ -89,9 +92,12 @@ QUIC_OPTIONS = {CurlOpt.QUIC_CID_LENGTH: "webkit", CurlOpt.QUIC_INITIAL_PACKET_N
 HTTP3 = 30  # CURL_HTTP_VERSION_3, as Response.http_version gives it
 # The background QUIC handshake may take this long (Chrome: 10 s before the crypto handshake).
 QUIC_PROBE_TIMEOUT = 10.0
-# Once QUIC worked for an origin, a request waits for a new QUIC handshake at most 4 times the
-# first one (within these bounds) before it goes over TCP, as Chrome delays its TCP job.
-QUIC_FALLBACK = (0.3, 2.0)
+# Once QUIC worked for an origin, a request whose QUIC connection is gone races a new QUIC
+# handshake with a TCP connection started 1.5 handshake times later (at most this long), as
+# Chrome delays its TCP job by 1.5 times the QUIC round trip.
+TCP_DELAY_MAX = 1.0
+# A request sent on a QUIC connection just found alive gets this long to reconnect if it died.
+QUIC_REQUEST_CONNECT = 2.0
 CACHE_MODES = ("default", "no-store", "reload", "no-cache", "force-cache")
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS", "TRACE")
 # Second-level labels under which registrable domains sit one label deeper (co.uk, com.au...).
@@ -352,9 +358,29 @@ def _first(headers: Any, name: str) -> Optional[str]:
     return values[0] if values else None
 
 
-def _cache_key(url: str) -> str:
+def _cache_url(url: str) -> str:
+    """The URL as in Chrome's cache key (HttpUtil::SpecForRequest): no fragment, no user info."""
     parts = urlsplit(url.split("#")[0])
-    return parts._replace(path=parts.path or "/").geturl()
+    netloc = parts.netloc.rpartition("@")[2].lower()
+    return parts._replace(netloc=netloc, path=parts.path or "/").geturl()
+
+
+def schemeful_site(url: str) -> str:
+    """net::SchemefulSite: the scheme and registrable domain of url ("https://example.com")."""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    return f"{parts.scheme}://" + (f"[{host}]" if ":" in host else _site(host))
+
+
+def cache_partition(url: str, mode: str, referer: Optional[str]) -> Tuple[str, str, bool]:
+    """The network partition of Chrome's cache key for a request: a navigation (main frame) is
+    keyed by its own site, and flagged when it comes from a cross-site page; a fetch() by the
+    site of its page."""
+    if mode == "navigate":
+        site = schemeful_site(url)
+        return site, site, bool(referer) and fetch_site(url, referer) == "cross-site"
+    site = schemeful_site(referer or url)
+    return site, site, False
 
 
 def _header(headers: Mapping[str, Optional[str]], name: str) -> Optional[str]:
@@ -365,8 +391,8 @@ class CacheEntry:
     """A stored response, with what the freshness computation needs (RFC 9111 4.2)."""
 
     def __init__(self, key: str, url: str, status_code: int, reason: str, headers: Any, http_version: int,
-                 vary: Dict[str, Optional[str]], request_time: float, response_time: float,
-                 content: Optional[bytes] = None, body_file: Optional[str] = None, body_size: int = 0):
+                 vary: Optional[Dict[str, Optional[str]]], request_time: float, response_time: float,
+                 content: bytes = b"", stored: Optional["chrome_cache.StoredResponse"] = None):
         self.key = key
         self.url = url
         self.status_code = status_code
@@ -374,31 +400,56 @@ class CacheEntry:
         self.headers = headers if isinstance(headers, curl_requests.Headers) else \
             curl_requests.Headers([tuple(pair) for pair in headers])
         self.http_version = http_version
-        self.vary = vary
+        self.vary = vary  # request header values by name; None for an entry Chrome wrote
         self.request_time = request_time
         self.response_time = response_time
-        self._content = content
-        self.body_file = body_file
-        self.body_size = len(content) if content is not None else body_size
-        self.file: Optional[str] = None  # its metadata, in a disk cache
+        self.content = content
+        self.stored = stored  # as read from a Chrome cache
+        self.on_disk = stored is not None
+        self.remote: Tuple[str, int] = stored.remote if stored is not None else ("", 0)
 
     @classmethod
     def from_response(cls, key: str, response: Any, vary: Dict[str, Optional[str]], request_time: float,
                       response_time: float) -> "CacheEntry":
         headers = [(k, v) for k, v in response.headers.multi_items() if k.lower() != "set-cookie"]
-        return cls(key, response.url or key, response.status_code, response.reason, curl_requests.Headers(headers),
-                   response.http_version, vary, request_time, response_time, content=response.content or b"")
+        entry = cls(key, response.url or key, response.status_code, response.reason, curl_requests.Headers(headers),
+                    response.http_version, vary, request_time, response_time, content=response.content or b"")
+        entry.remote = (getattr(response, "primary_ip", "") or "", getattr(response, "primary_port", 0) or 0)
+        return entry
 
-    @property
-    def content(self) -> bytes:
-        if self._content is not None:
-            return self._content
-        with open(self.body_file, "rb") as body:  # type: ignore[arg-type]
-            return body.read()
+    @classmethod
+    def from_stored(cls, stored: "chrome_cache.StoredResponse") -> Optional["CacheEntry"]:
+        """An entry of a Chrome cache, its body decoded (None if it cannot be)."""
+        if stored.truncated:
+            return None
+        headers = curl_requests.Headers(stored.headers)
+        try:
+            content = chrome_cache.decode_body(stored.body, _first(headers, "content-encoding"))
+        except Exception:  # noqa: BLE001 - a corrupt body is a miss
+            return None
+        if content is None:
+            return None
+        return cls(stored.key, stored.url, stored.status, stored.reason, headers, stored.http_version, None,
+                   stored.request_time, stored.response_time, content=content, stored=stored)
+
+    def to_stored(self) -> "chrome_cache.StoredResponse":
+        """The entry as Chrome stores it. The body is kept decoded: Content-Encoding goes (and
+        Content-Length follows the body), which Chrome serves as such."""
+        headers = [(name, value) for name, value in self.headers.multi_items()
+                   if name.lower() not in ("content-encoding", "set-cookie")]
+        headers = [(name, str(len(self.content)) if name.lower() == "content-length" else value)
+                   for name, value in headers]
+        vary = None
+        if self.vary:
+            vary = chrome_cache.vary_digest(list(self.vary), self.vary)
+        return chrome_cache.StoredResponse(self.key, self.status_code, self.reason or "", headers, self.content,
+                                           self.request_time, self.response_time, vary=vary,
+                                           alpn=chrome_cache.ALPN_BY_HTTP_VERSION.get(self.http_version, "http/1.1"),
+                                           remote=self.remote)
 
     @property
     def size(self) -> int:
-        return self.body_size + 64 * len(self.headers)
+        return len(self.content) + 64 * len(self.headers)
 
     def _directives(self) -> Dict[str, Optional[str]]:
         return _directives(self.headers.get_list("cache-control"))
@@ -445,6 +496,8 @@ class CacheEntry:
         return {name: value for name, value in found.items() if value}
 
     def matches(self, request_headers: Mapping[str, Optional[str]]) -> bool:
+        if self.vary is None:
+            return self.stored is None or self.stored.vary_matches(request_headers)
         normalize = lambda value: " ".join(value.split()) if value else None  # noqa: E731
         return all(normalize(_header(request_headers, name)) == normalize(value) for name, value in self.vary.items())
 
@@ -458,110 +511,115 @@ class CacheEntry:
         response.headers = curl_requests.Headers(self.headers.multi_items())
         response.content = self.content
         response.http_version = self.http_version
+        response.primary_ip, response.primary_port = self.remote
         response.from_cache, response.revalidated, response.stale = True, False, False
         return response
 
-    def metadata(self) -> Dict[str, Any]:
-        return {"key": self.key, "url": self.url, "status": self.status_code, "reason": self.reason,
-                "headers": [list(pair) for pair in self.headers.multi_items()], "http_version": self.http_version,
-                "vary": self.vary, "request_time": self.request_time, "response_time": self.response_time,
-                "size": self.body_size}
-
 
 class HttpCache:
-    """An HTTP cache as Chrome's (private, RFC 9111), least recently used out.
+    """An HTTP cache as Chrome's (private, RFC 9111, keyed by network partition), least recently
+    used out.
 
-    directory: keep it on disk (one metadata file and one body file per response), so that it
-    lasts from one run to the next, as Chrome's cache in a profile; None keeps it in memory.
-    One cache can serve several sessions: Session(context, cache=shared_cache).
+    directory: keep it on disk in Chrome's own format (stealthwright.chrome_cache): the block-file
+    cache on Windows, the simple cache elsewhere, or the format already in the directory. It
+    lasts from one run to the next and can be the cache of a Chrome profile (see for_profile):
+    the session serves what the browser cached and the browser what the session cached. While a
+    Chrome has it open, the disk is only read and new responses stay in memory until flush().
+    None keeps the cache in memory. One cache can serve several sessions:
+    Session(context, cache=shared_cache).
     """
 
     def __init__(self, directory: Union[str, "os.PathLike[str]", None] = None, max_bytes: int = 64 * 1024 * 1024):
         self.max_bytes = max_bytes
         self.directory = os.fspath(directory) if directory is not None else None
+        self.disk = chrome_cache.open_cache(self.directory) if self.directory is not None else None
         self._entries: "OrderedDict[str, List[CacheEntry]]" = OrderedDict()
         self._lock = threading.RLock()
-        if self.directory is not None:
-            os.makedirs(self.directory, exist_ok=True)
-            self._load()
+
+    @classmethod
+    def for_profile(cls, user_data_dir: Union[str, "os.PathLike[str]"], profile: str = "Default",
+                    **kwargs: Any) -> "HttpCache":
+        """The HTTP cache of a Chrome profile (launch_persistent_context's user_data_dir)."""
+        return cls(os.path.join(os.fspath(user_data_dir), profile, "Cache", "Cache_Data"), **kwargs)
+
+    @staticmethod
+    def key(url: str, partition: Optional[Tuple[str, str, bool]] = None) -> str:
+        """Chrome's cache key for url in a partition (top frame site, frame site, cross-site
+        navigation); by default the partition of a navigation to url."""
+        top, frame, cross = partition or cache_partition(url, "navigate", None)
+        return chrome_cache.cache_key(_cache_url(url), top, frame, cross)
 
     def __len__(self) -> int:
         with self._lock:
-            return sum(len(variants) for variants in self._entries.values())
+            memory = sum(len(variants) for variants in self._entries.values())
+            return memory + (len(self.disk) if self.disk is not None else 0)
 
     @property
     def size(self) -> int:
         with self._lock:
-            return sum(entry.size for variants in self._entries.values() for entry in variants)
+            memory = sum(entry.size for variants in self._entries.values() for entry in variants)
+            return memory + (self.disk.size if self.disk is not None else 0)
+
+    @property
+    def writable(self) -> bool:
+        """Whether the disk can be written (no Chrome has the cache open)."""
+        return self.disk is not None and self.disk.writable()
 
     # -- disk --
 
-    def _load(self) -> None:
-        found = []
-        for name in os.listdir(self.directory):  # type: ignore[arg-type]
-            if not name.endswith(".json"):
-                continue
-            path = os.path.join(self.directory, name)  # type: ignore[arg-type]
-            try:
-                with open(path, encoding="utf-8") as file:
-                    meta = jsonlib.load(file)
-                entry = CacheEntry(meta["key"], meta["url"], meta["status"], meta["reason"], meta["headers"],
-                                   meta["http_version"], meta["vary"], meta["request_time"], meta["response_time"],
-                                   body_file=path[:-5] + ".body", body_size=meta["size"])
-            except (OSError, ValueError, KeyError, TypeError):
-                continue
-            if os.path.exists(entry.body_file):  # type: ignore[arg-type]
-                entry.file = path
-                found.append(entry)
-        for entry in sorted(found, key=lambda e: e.response_time):
-            self._entries.setdefault(entry.key, []).insert(0, entry)
-            self._entries.move_to_end(entry.key)
+    def _save(self, entry: CacheEntry) -> bool:
+        """Write entry to the disk, if there is one and no Chrome has it open."""
+        if self.disk is None or not self.disk.writable():
+            return False
+        try:
+            self.disk.put(entry.to_stored())
+        except OSError:
+            return False
+        entry.on_disk = True
+        return True
 
-    def _write(self, entry: CacheEntry, body: bool = True) -> None:
-        if self.directory is None:
-            return
-        name = hashlib.sha256((entry.key + "\n" + jsonlib.dumps(sorted(entry.vary.items()))).encode()).hexdigest()[:40]
-        base = os.path.join(self.directory, name)
-        if body:
-            content = entry.content
-            with open(base + ".body.tmp", "wb") as file:
-                file.write(content)
-            os.replace(base + ".body.tmp", base + ".body")
-            entry._content, entry.body_file = None, base + ".body"
-        with open(base + ".json.tmp", "w", encoding="utf-8") as file:
-            jsonlib.dump(entry.metadata(), file)
-        os.replace(base + ".json.tmp", base + ".json")
-        entry.file = base + ".json"
+    def _disk_delete(self, key: str) -> None:
+        if self.disk is not None and self.disk.writable():
+            with suppress(OSError):
+                self.disk.delete(key)
 
-    @staticmethod
-    def _delete(entry: CacheEntry) -> None:
-        for path in (entry.file, entry.body_file):
-            if path:
-                with suppress(OSError):
-                    os.remove(path)
-
-    def _forget(self, key: str) -> None:
-        for entry in self._entries.pop(key, []):
-            self._delete(entry)
+    def flush(self) -> int:
+        """Write the responses kept in memory while the disk could not be written (a Chrome had
+        the cache open); the number written."""
+        written = 0
+        with self._lock:
+            for key in list(self._entries):
+                variants = self._entries[key]
+                if variants and self._save(variants[0]):
+                    del self._entries[key]
+                    written += 1
+        return written
 
     # -- cache --
 
     def clear(self) -> None:
         with self._lock:
-            for key in list(self._entries):
-                self._forget(key)
+            self._entries.clear()
+            if self.disk is not None and self.disk.writable():
+                self.disk.clear()
 
-    def get(self, url: str, request_headers: Mapping[str, Optional[str]]) -> Optional[CacheEntry]:
-        key = _cache_key(url)
+    def get(self, url: str, request_headers: Mapping[str, Optional[str]],
+            partition: Optional[Tuple[str, str, bool]] = None) -> Optional[CacheEntry]:
+        key = self.key(url, partition)
         with self._lock:
             for entry in self._entries.get(key, ()):
                 if entry.matches(request_headers):
                     self._entries.move_to_end(key)
                     return entry
-        return None
+            if self.disk is None:
+                return None
+            stored = self.disk.get(key)
+        entry = CacheEntry.from_stored(stored) if stored is not None else None
+        return entry if entry is not None and entry.matches(request_headers) else None
 
     def store(self, url: str, request_headers: Mapping[str, Optional[str]], response: Any,
-              request_time: float, response_time: Optional[float] = None) -> Optional[CacheEntry]:
+              request_time: float, response_time: Optional[float] = None,
+              partition: Optional[Tuple[str, str, bool]] = None) -> Optional[CacheEntry]:
         """Keep a response to a GET if HTTP lets a private cache keep it."""
         headers = response.headers
         response_directives = _directives(headers.get_list("cache-control"))
@@ -575,7 +633,7 @@ class HttpCache:
                       if name.strip()]
         if "*" in vary_names:
             return None
-        key = _cache_key(url)
+        key = self.key(url, partition)
         entry = CacheEntry.from_response(key, response, {name: _header(request_headers, name) for name in vary_names},
                                          request_time, response_time or time.time())
         if entry.lifetime() <= 0 and not entry.validators():
@@ -583,12 +641,18 @@ class HttpCache:
         if entry.size > self.max_bytes:
             return None
         with self._lock:
-            variants = [old for old in self._entries.pop(key, []) if old.vary != entry.vary]  # same files
-            self._write(entry)
+            if self._save(entry):  # Chrome keeps one response per key
+                self._entries.pop(key, None)
+                return entry
+            variants = [old for old in self._entries.pop(key, []) if old.vary != entry.vary]
             self._entries[key] = [entry, *variants]
-            while self.size > self.max_bytes and len(self._entries) > 1:
-                self._forget(next(iter(self._entries)))
+            while self.size_in_memory > self.max_bytes and len(self._entries) > 1:
+                self._entries.popitem(last=False)
         return entry
+
+    @property
+    def size_in_memory(self) -> int:
+        return sum(entry.size for variants in self._entries.values() for entry in variants)
 
     def freshen(self, entry: CacheEntry, not_modified: Any, request_time: float) -> Any:
         """The stored response, with the headers of a 304 (RFC 9111 4.3.4)."""
@@ -598,8 +662,8 @@ class HttpCache:
             merged += [(k, v) for k, v in not_modified.headers.multi_items() if k.lower() in updated]
             entry.headers = curl_requests.Headers(merged)
             entry.request_time, entry.response_time = request_time, time.time()
-            if entry.file:
-                self._write(entry, body=False)
+            if entry.on_disk and not self._save(entry) and entry.key not in self._entries:
+                self._entries[entry.key] = [entry]  # the disk is busy: kept in memory meanwhile
         response = entry.response()
         response.revalidated = True
         response.http_version = not_modified.http_version
@@ -609,7 +673,7 @@ class HttpCache:
     def serve(entry: CacheEntry) -> Any:
         return entry.response()
 
-    def invalidate(self, url: str, response: Any = None) -> None:
+    def invalidate(self, url: str, response: Any = None, partition: Optional[Tuple[str, str, bool]] = None) -> None:
         """Forget url after an unsafe request to it, and the same-origin Location / Content-Location."""
         urls = [url]
         for name in ("location", "content-location"):
@@ -620,7 +684,9 @@ class HttpCache:
                     urls.append(target)
         with self._lock:
             for target in urls:
-                self._forget(_cache_key(target))
+                key = self.key(target, partition)
+                self._entries.pop(key, None)
+                self._disk_delete(key)
 
 
 # --- HTTP/3 --------------------------------------------------------------------------------------
@@ -889,6 +955,19 @@ def _free_slist(head: Any) -> None:
         lib.curl_slist_free_all(head)
 
 
+class _Job:
+    """A connection being set up in the background (Chrome's QUIC job or TCP job)."""
+
+    def __init__(self):
+        self.done = False
+        self.ok = False
+        self.event = threading.Event()
+
+    def finish(self, ok: bool) -> None:
+        self.ok, self.done = ok, True
+        self.event.set()
+
+
 class _Base:
     def __init__(self, identity: Optional[Identity], fingerprint: Any, impersonate: Optional[str], proxy: Any,
                  cache: Union[bool, str, "os.PathLike[str]", HttpCache, None], http3: bool, alt_svc: Optional[AltSvc]):
@@ -945,11 +1024,15 @@ class _Base:
             options.update({CurlOpt.NOPROGRESS: 0, CurlOpt.XFERINFOFUNCTION: progress})
         return options
 
-    def _quic_timeout(self, url: str, options: Mapping[str, Any]) -> Tuple[float, float]:
-        """The request's timeout, with the time a QUIC handshake gets before TCP takes over."""
+    def _tcp_delay(self, url: str) -> float:
+        """How long the TCP connection waits for QUIC: 1.5 QUIC round trips once QUIC worked
+        (Chrome), none while it is unconfirmed."""
         seconds = self.alt_svc.handshake(url)
-        low, high = QUIC_FALLBACK
-        connect = high if seconds is None else max(low, min(high, 4 * seconds + 0.1))
+        return 0.0 if seconds is None else min(TCP_DELAY_MAX, 1.5 * seconds)
+
+    def _quic_timeout(self, url: str, options: Mapping[str, Any]) -> Tuple[float, float]:
+        """The request's timeout, with a bounded connect time (its connection was just up)."""
+        connect = QUIC_REQUEST_CONNECT
         total = options.get("timeout", self._timeout)
         if isinstance(total, tuple):
             total = sum(total)
@@ -1061,13 +1144,14 @@ class _Base:
         return cache
 
     def _lookup(self, method: str, url: str, headers: Mapping[str, Optional[str]], policy: str,
-                options: Mapping[str, Any]) -> Tuple[Optional[CacheEntry], Optional[Dict[str, str]], bool]:
+                options: Mapping[str, Any], partition: Optional[Tuple[str, str, bool]] = None
+                ) -> Tuple[Optional[CacheEntry], Optional[Dict[str, str]], bool]:
         """The cached response for a request, the validators when it must be revalidated, and
         whether it is served now and revalidated in the background (stale-while-revalidate)."""
         if (self.cache is None or method != "GET" or policy in ("reload", "no-store")
                 or options.get("stream") or options.get("content_callback")):
             return None, None, False
-        entry = self.cache.get(url, headers)
+        entry = self.cache.get(url, headers, partition)
         if entry is None:
             return None, None, False
         if policy == "force-cache" or (policy == "default" and entry.fresh()):
@@ -1078,13 +1162,19 @@ class _Base:
         return (entry, validators, False) if validators else (None, None, False)
 
     def _route(self, url: str, options: Mapping[str, Any]) -> str:
-        """"h3", "tcp", or "probe" (TCP now, and a QUIC handshake in the background)."""
+        """"tcp", "probe" (h3 announced, QUIC unconfirmed) or "h3" (QUIC worked)."""
         if not self.http3 or "http_version" in options or urlsplit(url).scheme != "https":
             return "tcp"
-        state = self.alt_svc.state(url)
-        if state == "probe" and _prereq_abort() is None:
-            return "h3"  # no background handshake possible: QUIC right away, TCP if it fails
-        return state
+        return self.alt_svc.state(url)
+
+    @staticmethod
+    def _winner(quic: "_Job", tcp: Optional["_Job"]) -> Optional[str]:
+        """Which connection carries the request, once one is known."""
+        if quic.done and quic.ok:
+            return "h3"
+        if tcp is not None and tcp.done and (tcp.ok or quic.done):
+            return "tcp"
+        return None
 
     def _send_options(self, url: str, headers: Dict[str, Optional[str]], options: Dict[str, Any],
                       route: str = "tcp") -> Dict[str, Any]:
@@ -1111,7 +1201,8 @@ class _Base:
         return {**options, "headers": headers, "extra_fp": {**extra, "header_order": order}}
 
     def _finish(self, method: str, url: str, headers: Mapping[str, Optional[str]], response: Any,
-                entry: Optional[CacheEntry], request_time: float, h3: bool, policy: str, options: Mapping[str, Any]) -> Any:
+                entry: Optional[CacheEntry], request_time: float, h3: bool, policy: str, options: Mapping[str, Any],
+                partition: Optional[Tuple[str, str, bool]] = None) -> Any:
         """Alt-Svc and the cache after a response from the network."""
         response.from_cache = response.revalidated = response.stale = False
         if h3 and response.http_version == HTTP3:
@@ -1123,9 +1214,9 @@ class _Base:
             return self.cache.freshen(entry, response, request_time)
         if method == "GET":
             if policy != "no-store" and not options.get("stream") and not options.get("content_callback"):
-                self.cache.store(url, headers, response, request_time)
+                self.cache.store(url, headers, response, request_time, partition=partition)
         elif method not in SAFE_METHODS and response.status_code < 400:
-            self.cache.invalidate(url, response)
+            self.cache.invalidate(url, response, partition)
         return response
 
     def _redirect_site(self, site: Optional[str], url: str, referer: Optional[str], response: Any) -> str:
@@ -1173,6 +1264,7 @@ class Session(_Base):
         self.context = context
         self.cookies = CookieJar()
         tcp, self._quic_arguments = self._curl_arguments(proxy, options)
+        self._tcp_options = {k: v for k, v in options.items() if k in ("timeout", "verify")}
         # One handle, used under a lock: the background revalidations go on its connections.
         self.curl = _sync_session(**tcp)
         self._curl_lock = threading.Lock()
@@ -1181,6 +1273,7 @@ class Session(_Base):
         self._quic_locks: Dict[Tuple[str, int], threading.Lock] = {}
         self._guard = threading.Lock()
         self._threads: Dict[Any, threading.Thread] = {}
+        self._jobs: Dict[Any, _Job] = {}
         self._pending: List[Tuple[str, Any]] = []  # Set-Cookie of background responses, for this thread
         self._progress = _progress_callback(lambda: self._closing)
 
@@ -1249,36 +1342,98 @@ class Session(_Base):
         entry = self._connect_entry(url)
         return [entry] if entry else []
 
-    def _probe(self, url: str) -> None:
-        """Chrome's background QUIC job: the handshake alone, whose connection the next requests use."""
+    def _connect_only(self, session: Any, lock: threading.Lock, url: str, curl_options: Dict[str, Any],
+                      **send: Any) -> bool:
+        """Set up a connection without a request: a PREREQFUNCTION stops the transfer once it is
+        connected (or has found its connection alive), and the connection stays in the pool."""
+        with lock:
+            saved = session.curl_options
+            options = {**curl_options, CurlOpt.PREREQFUNCTION: _prereq_abort()}
+            if self._progress:
+                options.update({CurlOpt.NOPROGRESS: 0, CurlOpt.XFERINFOFUNCTION: self._progress[1]})
+            session.curl_options = options
+            try:
+                session.request("GET", url, **send)
+                return True
+            except curl_requests.exceptions.RequestException as error:
+                return int(getattr(error, "code", 0) or 0) == 42  # stopped once connected
+            finally:
+                session.curl_options = saved
+                if self._closing and session is not self.curl:  # close() left this handle to the job
+                    session.close()
+
+    def _job(self, kind: str, url: str, target: Any) -> _Job:
+        name = (kind, AltSvc._key(url))
+        with self._guard:
+            job = self._jobs.get(name)
+            if job is not None:
+                return job
+            job = self._jobs[name] = _Job()
+            if self._closing:
+                job.finish(False)
+                return job
+            thread = threading.Thread(target=self._run, args=(name, target, (url, job)), daemon=True,
+                                      name="stealthwright-http")
+            self._threads[name] = thread
+        thread.start()
+        return job
+
+    def _end_job(self, kind: str, url: str, job: _Job, ok: bool) -> None:
+        with self._guard:
+            if self._jobs.get((kind, AltSvc._key(url))) is job:
+                del self._jobs[(kind, AltSvc._key(url))]
+        job.finish(ok)
+
+    def _probe(self, url: str, job: _Job) -> None:
+        """Chrome's QUIC job: the handshake alone (or the live connection found), whose
+        connection the requests use."""
         session, lock = self._quic_session(AltSvc._key(url))
         started, ok = time.monotonic(), False
-        with lock:
-            progress = self._progress[1] if self._progress else None
-            session.curl_options = self._quic_curl_options(self._entries(url), probe=True, progress=progress)
-            try:
-                session.request("GET", url, http_version="v3only", timeout=(QUIC_PROBE_TIMEOUT, 1.0))
-                ok = True
-            except curl_requests.exceptions.RequestException as error:
-                ok = int(getattr(error, "code", 0) or 0) == 42  # stopped once connected, before the request
-            finally:
-                session.curl_options = self._quic_curl_options(self._entries(url))
-                if self._closing:  # close() left this handle to the handshake
-                    session.close()
-        if self._closing:
-            return
-        if ok:
-            self.alt_svc.working(url, time.monotonic() - started)
-        else:
-            self.alt_svc.broken(url)
+        try:
+            ok = self._connect_only(session, lock, url, self._quic_curl_options(self._entries(url)),
+                                    http_version="v3only", timeout=(QUIC_PROBE_TIMEOUT, 1.0))
+            if not self._closing:
+                if ok:
+                    if self.alt_svc.handshake(url) is None or time.monotonic() - started > 0.005:
+                        self.alt_svc.working(url, time.monotonic() - started)  # a real handshake: its time
+                    else:
+                        self.alt_svc.worked(url)
+                else:
+                    self.alt_svc.broken(url)
+        finally:
+            self._end_job("probe", url, job, ok)
 
-    def _revalidate(self, url: str, headers: Dict[str, Optional[str]], entry: CacheEntry, options: Dict[str, Any]) -> None:
+    def _tcp_connect(self, url: str, job: _Job) -> None:
+        """Chrome's TCP job: a TCP connection (or the live one found) in the session's pool."""
+        ok = False
+        try:
+            send = self._send_options(url, {}, dict(self._tcp_options))
+            ok = self._connect_only(self.curl, self._curl_lock, url, dict(self.curl.curl_options), **send)
+        finally:
+            self._end_job("tcp", url, job, ok)
+
+    def _race(self, url: str) -> str:
+        """QUIC or TCP for a request to an origin that announced h3, as Chrome's job controller:
+        the QUIC job first, the TCP job after a delay, the request on the first connection up."""
+        quic = self._job("probe", url, self._probe)
+        quic.event.wait(self._tcp_delay(url))
+        tcp = None if quic.done else self._job("tcp", url, self._tcp_connect)
+        while True:
+            winner = self._winner(quic, tcp)
+            if winner is not None:
+                return winner
+            if quic.done and tcp is None:
+                return "tcp"
+            quic.event.wait(0.002)
+
+    def _revalidate(self, url: str, headers: Dict[str, Optional[str]], entry: CacheEntry, options: Dict[str, Any],
+                    partition: Optional[Tuple[str, str, bool]] = None) -> None:
         if self._closing:
             return
         request_time = time.time()
         response, h3 = self._send("GET", url, dict(headers), options, abortable=True)
         self._pending.append((url, response))
-        self._finish("GET", url, headers, response, entry, request_time, h3, "default", options)
+        self._finish("GET", url, headers, response, entry, request_time, h3, "default", options, partition)
 
     # -- requests --
 
@@ -1300,8 +1455,9 @@ class Session(_Base):
     def _send(self, method: str, url: str, headers: Dict[str, Optional[str]], options: Dict[str, Any],
               abortable: bool = False, **body: Any):
         route = self._route(url, options)
-        if route == "probe":
-            self._background(("probe", AltSvc._key(url)), self._probe, url)
+        if route != "tcp":
+            # Without callbacks, no background connection: QUIC right away, TCP if it fails.
+            route = self._race(url) if _prereq_abort() is not None else "h3"
         if route == "h3":
             session, lock = self._quic_session(AltSvc._key(url))
             send = self._send_options(url, headers, options, "h3")
@@ -1344,14 +1500,16 @@ class Session(_Base):
         for _ in range(max_redirects + 1):
             cookies = self._cookies_for(url)
             request_headers = self._headers(method, url, mode, referer, content_type, headers, cookies, site, cache)
-            entry, conditional, background = self._lookup(method, url, request_headers, policy, options)
+            partition = cache_partition(url, mode, referer)
+            entry, conditional, background = self._lookup(method, url, request_headers, policy, options, partition)
             if entry is not None and (conditional is None or background):
                 response = self.cache.serve(entry)  # type: ignore[union-attr]
                 if background:  # stale-while-revalidate: served now, revalidated behind
                     response.stale = True
                     revalidation = self._headers(method, url, mode, referer, content_type, headers, cookies, site,
                                                  cache, conditional)
-                    self._background(("revalidate", entry.key), self._revalidate, url, revalidation, entry, options)
+                    self._background(("revalidate", entry.key), self._revalidate, url, revalidation, entry, options,
+                                     partition)
             else:
                 if conditional:
                     request_headers = self._headers(method, url, mode, referer, content_type, headers, cookies, site,
@@ -1359,7 +1517,8 @@ class Session(_Base):
                 request_time = time.time()
                 response, h3 = self._send(method, url, request_headers, options, data=data, json=json, content=content)
                 self._store(url, response)
-                response = self._finish(method, url, request_headers, response, entry, request_time, h3, policy, options)
+                response = self._finish(method, url, request_headers, response, entry, request_time, h3, policy, options,
+                                        partition)
             if not allow_redirects or response.status_code not in REDIRECTS or "location" not in response.headers:
                 break
             history.append(response)
@@ -1407,6 +1566,8 @@ class Session(_Base):
         with self._guard:
             self._closing = True
         self.wait(handshakes=False)  # a background handshake closes its own handle when it ends
+        if self.cache is not None and self.cache.disk is not None:
+            self.cache.flush()  # what waited for a Chrome to close the cache
         with self._curl_lock:
             self.curl.close()
         handshakes = False
@@ -1445,7 +1606,11 @@ class AsyncSession(_Base):
         self.quic: Optional[Any] = None  # QUIC connections, created for the first origin over HTTP/3
         self._quic_probe: Optional[Any] = None  # background handshakes, on the same connection pool
         self._quic_entries: Dict[Tuple[str, int], str] = {}
+        self._tcp_arguments = tcp
+        self._tcp_probe: Optional[Any] = None  # TCP connections set up without a request, same pool
+        self._tcp_options = {k: v for k, v in options.items() if k in ("timeout", "verify")}
         self._tasks: Dict[Any, Any] = {}
+        self._jobs: Dict[Any, _Job] = {}
         self._progress = _progress_callback(lambda: self._closing)
 
     @classmethod
@@ -1513,38 +1678,92 @@ class AsyncSession(_Base):
             self._quic_entries.pop(key, None)
         return sorted(self._quic_entries.values())
 
-    async def _probe(self, url: str) -> None:
-        quic = self._quic_session()
-        if self._quic_probe is None:
-            self._quic_probe = _AsyncCurlSession(async_curl=quic.acurl, **self._quic_arguments)
-        progress = self._progress[1] if self._progress else None
-        self._quic_probe.curl_options = self._quic_curl_options(self._entries(url), probe=True, progress=progress)
-        started, ok = time.monotonic(), False
+    async def _connect_only(self, session: Any, url: str, curl_options: Dict[str, Any], **send: Any) -> bool:
+        options = {**curl_options, CurlOpt.PREREQFUNCTION: _prereq_abort()}
+        if self._progress:
+            options.update({CurlOpt.NOPROGRESS: 0, CurlOpt.XFERINFOFUNCTION: self._progress[1]})
+        session.curl_options = options
         try:
-            await self._quic_probe.request("GET", url, http_version="v3only", timeout=(QUIC_PROBE_TIMEOUT, 1.0))
-            ok = True
+            await session.request("GET", url, **send)
+            return True
         except curl_requests.exceptions.RequestException as error:
-            ok = int(getattr(error, "code", 0) or 0) == 42
+            return int(getattr(error, "code", 0) or 0) == 42
+
+    def _job(self, kind: str, url: str, target: Any) -> _Job:
+        name = (kind, AltSvc._key(url))
+        job = self._jobs.get(name)
+        if job is not None:
+            return job
+        job = self._jobs[name] = _Job()
         if self._closing:
-            return
-        if ok:
-            self.alt_svc.working(url, time.monotonic() - started)
+            job.finish(False)
         else:
-            self.alt_svc.broken(url)
+            self._tasks[name] = asyncio.ensure_future(self._run(name, target, (url, job)))
+        return job
+
+    def _end_job(self, kind: str, url: str, job: _Job, ok: bool) -> None:
+        if self._jobs.get((kind, AltSvc._key(url))) is job:
+            del self._jobs[(kind, AltSvc._key(url))]
+        job.finish(ok)
+
+    async def _probe(self, url: str, job: _Job) -> None:
+        ok = False
+        try:
+            quic = self._quic_session()
+            if self._quic_probe is None:
+                self._quic_probe = _AsyncCurlSession(async_curl=quic.acurl, **self._quic_arguments)
+            started = time.monotonic()
+            ok = await self._connect_only(self._quic_probe, url, self._quic_curl_options(self._entries(url)),
+                                          http_version="v3only", timeout=(QUIC_PROBE_TIMEOUT, 1.0))
+            if not self._closing:
+                if ok:
+                    if self.alt_svc.handshake(url) is None or time.monotonic() - started > 0.005:
+                        self.alt_svc.working(url, time.monotonic() - started)
+                    else:
+                        self.alt_svc.worked(url)
+                else:
+                    self.alt_svc.broken(url)
+        finally:
+            self._end_job("probe", url, job, ok)
+
+    async def _tcp_connect(self, url: str, job: _Job) -> None:
+        ok = False
+        try:
+            if self._tcp_probe is None:
+                self._tcp_probe = _AsyncCurlSession(async_curl=self.curl.acurl, **self._tcp_arguments)
+            send = self._send_options(url, {}, dict(self._tcp_options))
+            ok = await self._connect_only(self._tcp_probe, url, dict(self.curl.curl_options), **send)
+        finally:
+            self._end_job("tcp", url, job, ok)
+
+    async def _race(self, url: str) -> str:
+        quic = self._job("probe", url, self._probe)
+        deadline = time.monotonic() + self._tcp_delay(url)
+        await asyncio.sleep(0)
+        while not quic.done and time.monotonic() < deadline:
+            await asyncio.sleep(min(0.002, max(0.0, deadline - time.monotonic())))
+        tcp = None if quic.done else self._job("tcp", url, self._tcp_connect)
+        while True:
+            winner = self._winner(quic, tcp)
+            if winner is not None:
+                return winner
+            if quic.done and tcp is None:
+                return "tcp"
+            await asyncio.sleep(0.002)
 
     async def _revalidate(self, url: str, headers: Dict[str, Optional[str]], entry: CacheEntry,
-                          options: Dict[str, Any]) -> None:
+                          options: Dict[str, Any], partition: Optional[Tuple[str, str, bool]] = None) -> None:
         request_time = time.time()
         response, h3 = await self._send("GET", url, dict(headers), options)
         await self._store(url, response)
-        self._finish("GET", url, headers, response, entry, request_time, h3, "default", options)
+        self._finish("GET", url, headers, response, entry, request_time, h3, "default", options, partition)
 
     # -- requests --
 
     async def _send(self, method: str, url: str, headers: Dict[str, Optional[str]], options: Dict[str, Any], **body: Any):
         route = self._route(url, options)
-        if route == "probe":
-            self._background(("probe", AltSvc._key(url)), self._probe, url)
+        if route != "tcp":
+            route = await self._race(url) if _prereq_abort() is not None else "h3"
         if route == "h3":
             quic = self._quic_session()
             quic.curl_options = self._quic_curl_options(self._entries(url))
@@ -1578,14 +1797,16 @@ class AsyncSession(_Base):
         for _ in range(max_redirects + 1):
             cookies = await self._cookies_for(url)
             request_headers = self._headers(method, url, mode, referer, content_type, headers, cookies, site, cache)
-            entry, conditional, background = self._lookup(method, url, request_headers, policy, options)
+            partition = cache_partition(url, mode, referer)
+            entry, conditional, background = self._lookup(method, url, request_headers, policy, options, partition)
             if entry is not None and (conditional is None or background):
                 response = self.cache.serve(entry)  # type: ignore[union-attr]
                 if background:
                     response.stale = True
                     revalidation = self._headers(method, url, mode, referer, content_type, headers, cookies, site,
                                                  cache, conditional)
-                    self._background(("revalidate", entry.key), self._revalidate, url, revalidation, entry, options)
+                    self._background(("revalidate", entry.key), self._revalidate, url, revalidation, entry, options,
+                                     partition)
             else:
                 if conditional:
                     request_headers = self._headers(method, url, mode, referer, content_type, headers, cookies, site,
@@ -1593,7 +1814,8 @@ class AsyncSession(_Base):
                 request_time = time.time()
                 response, h3 = await self._send(method, url, request_headers, options, data=data, json=json, content=content)
                 await self._store(url, response)
-                response = self._finish(method, url, request_headers, response, entry, request_time, h3, policy, options)
+                response = self._finish(method, url, request_headers, response, entry, request_time, h3, policy, options,
+                                        partition)
             if not allow_redirects or response.status_code not in REDIRECTS or "location" not in response.headers:
                 break
             history.append(response)
@@ -1635,8 +1857,12 @@ class AsyncSession(_Base):
         for task in list(self._tasks.values()):
             task.cancel()
         await self.wait()
+        if self.cache is not None and self.cache.disk is not None:
+            self.cache.flush()
         if self._quic_probe is not None:
             await self._quic_probe.close()
+        if self._tcp_probe is not None:
+            await self._tcp_probe.close()
         if self.quic is not None:
             await self.quic.close()
         await self.curl.close()

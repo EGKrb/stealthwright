@@ -27,8 +27,13 @@ ROOT = Path(__file__).resolve().parent.parent
 FINGERPRINT_REQUIRES = [
     'apify_fingerprint_datapoints; extra == "fingerprint"',
 ]
-# stealthwright.http: requests with the browser's TLS fingerprint, headers and cookies.
-HTTP_REQUIRES = ['curl_cffi>=0.17; extra == "http"']
+# stealthwright.http: requests with the browser's TLS fingerprint, headers and cookies; Brotli
+# and zstd to read the bodies Chrome keeps encoded in its cache (zstd is in Python from 3.14).
+HTTP_REQUIRES = [
+    'curl_cffi>=0.17; extra == "http"',
+    'brotli>=1.1; extra == "http"',
+    'zstandard>=0.22; python_version < "3.14" and extra == "http"',
+]
 
 
 def add_fingerprint(package: Path) -> dict[str, bytes]:

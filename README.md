@@ -27,7 +27,7 @@ python -m builder --playwright 1.66.0 --platform manylinux1_x86_64
 python -m builder --wheel playwright-1.66.0-py3-none-win_amd64.whl
 pip install dist/stealthwright-1.66.0-py3-none-win_amd64.whl
 pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[fingerprint]"  # avec stealthwright.fingerprint
-pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[http]"         # avec stealthwright.http (curl_cffi)
+pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[http]"         # avec stealthwright.http (curl_cffi, brotli, zstandard)
 stealthwright install chrome                          # ou: chromium
 ```
 
@@ -158,10 +158,11 @@ with Session(context) as http:                         # proxy=... : le même qu
 | Élément | Comme le navigateur |
 | --- | --- |
 | TLS et HTTP/2 | La cible curl_cffi la plus récente qui ne dépasse pas la version de Chrome (`chrome154` pour Chrome 158). Mesuré sur tls.peet.ws : même JA4, même empreinte HTTP/2 (akamai) que Chrome 158. Le JA3 change à chaque connexion, chez Chrome comme chez curl. |
-| HTTP/3 | Comme Chrome : HTTP/2 à la première visite. Quand une origine annonce `h3` dans `Alt-Svc` (sur son port, un autre port ou un autre hôte ; durée `ma` respectée, `clear` compris), la requête suivante reste sur la connexion ouverte pendant qu'une poignée de main QUIC se fait en arrière-plan, sans requête, comme la tâche QUIC de Chrome ; les requêtes passent ensuite sur cette connexion QUIC. Aucune requête n'attend QUIC : un UDP bloqué ou une origine sans serveur QUIC ne retarde rien, la poignée de main échoue en arrière-plan et l'origine reste en TCP 5 minutes, puis 10, 20... comme dans Chrome. La poignée de main est celle de Chrome (premier numéro de paquet 1, pas d'identifiant de connexion client, 8 octets côté serveur ; curl donne 0 et 20 octets). Mesuré sur fp.impersonate.pro : même empreinte QUIC, même perk normalisé, même JA3N que Chrome 158, et la requête HTTP/3 part bien sur la connexion de la poignée de main. Pas de QUIC derrière un proxy, comme dans Chrome. `http3=False` le coupe. |
+| HTTP/3 | Comme Chrome : HTTP/2 à la première visite. Quand une origine annonce `h3` dans `Alt-Svc` (sur son port, un autre port ou un autre hôte ; durée `ma` respectée, `clear` compris), la requête suivante reste sur la connexion ouverte pendant qu'une poignée de main QUIC se fait en arrière-plan, sans requête, comme la tâche QUIC de Chrome ; les requêtes passent ensuite sur cette connexion QUIC. Aucune requête n'attend QUIC : un UDP bloqué ou une origine sans serveur QUIC ne retarde rien, la poignée de main échoue en arrière-plan et l'origine reste en TCP 5 minutes, puis 10, 20... comme dans Chrome. La poignée de main est celle de Chrome (premier numéro de paquet 1, pas d'identifiant de connexion client, 8 octets côté serveur ; curl donne 0 et 20 octets). Mesuré sur fp.impersonate.pro : même empreinte QUIC, même perk normalisé, même JA3N que Chrome 158, et la requête HTTP/3 part bien sur la connexion de la poignée de main. Quand QUIC a déjà marché pour une origine mais que sa connexion s'est fermée, la requête suivante lance une nouvelle poignée de main QUIC et, 1,5 fois la durée de la dernière poignée de main plus tard (au plus 1 s), une connexion TCP en parallèle : la première établie porte la requête, comme la course QUIC/TCP de Chrome (qui retarde sa tâche TCP de 1,5 fois le RTT QUIC). Un QUIC qui ne répond plus ne retarde donc la requête que de ce délai. Pas de QUIC derrière un proxy, comme dans Chrome. `http3=False` le coupe. |
 | En-têtes | User agent, Client Hints, `Accept` et `Accept-Language`, lus une fois dans le contexte (une page ouverte puis fermée sur une adresse servie par le navigateur lui-même) ou repris d'une empreinte `stealthwright.fingerprint` (`Session(fingerprint=fp)`). |
 | Ordre et valeurs des en-têtes | Ceux de Chrome, relevés sur ses trames HTTP/2, pour une navigation (lien, URL tapée, formulaire) et pour un `fetch()`. `Sec-Fetch-Site`, `Sec-Fetch-Mode`, `Sec-Fetch-Dest`, `Sec-Fetch-User`, `Referer` (strict-origin-when-cross-origin), `Origin`, `Priority` et `Content-Type` sont calculés comme Chrome les donne. curl-impersonate imposerait son propre ordre (cookie après `priority`, `cache-control: max-age=0` ajouté) : l'ordre de Chrome lui est passé à chaque requête. En HTTP/1.1 (`http://`, ou un serveur HTTPS sans HTTP/2), `Connection: keep-alive` suit `Host` et `Priority` n'est pas envoyé, comme chez Chrome ; en `http://`, pas de proposition `h2c`. |
-| Cache HTTP | Un cache privé comme celui de Chrome (RFC 9111), en mémoire ou sur disque (`cache="dossier"` ou `HttpCache("dossier")` : il dure d'une exécution à l'autre, comme le cache d'un profil Chrome) : une réponse fraîche (`max-age`, `Expires`, ou 10 % de l'âge de `Last-Modified`) est resservie sans requête, une réponse périmée est revalidée par `If-None-Match` / `If-Modified-Since` (placés après `Cookie`, comme Chrome) et un 304 met à jour ses en-têtes. Dans la fenêtre `stale-while-revalidate`, la réponse périmée est servie tout de suite et revalidée en arrière-plan, comme dans Chrome (`response.stale`). `Vary`, `no-store`, `no-cache` et l'invalidation après un POST/PUT/DELETE sont respectés, et le cache ne garde pas les `Set-Cookie`. `cache=` reprend les modes de `fetch()` (`"no-cache"` pour un rechargement, `"reload"`, `"no-store"`, `"force-cache"`), avec les en-têtes que Chrome ajoute (`Cache-Control: max-age=0`, ou `Pragma` et `Cache-Control: no-cache` en tête). `response.from_cache` et `response.revalidated` le disent. `Session(cache=False)` le coupe, et un `HttpCache()` peut servir plusieurs sessions. |
+| Cache HTTP | Un cache privé comme celui de Chrome (RFC 9111), avec ses clés (partition réseau : site de la page, ou de l'URL pour une navigation, marquée si elle vient d'un autre site ; puis l'URL), en mémoire ou sur disque dans le format même de Chrome (voir ci-dessous) : une réponse fraîche (`max-age`, `Expires`, ou 10 % de l'âge de `Last-Modified`) est resservie sans requête, une réponse périmée est revalidée par `If-None-Match` / `If-Modified-Since` (placés après `Cookie`, comme Chrome) et un 304 met à jour ses en-têtes. Dans la fenêtre `stale-while-revalidate`, la réponse périmée est servie tout de suite et revalidée en arrière-plan, comme dans Chrome (`response.stale`). `Vary`, `no-store`, `no-cache` et l'invalidation après un POST/PUT/DELETE sont respectés, et le cache ne garde pas les `Set-Cookie`. `cache=` reprend les modes de `fetch()` (`"no-cache"` pour un rechargement, `"reload"`, `"no-store"`, `"force-cache"`), avec les en-têtes que Chrome ajoute (`Cache-Control: max-age=0`, ou `Pragma` et `Cache-Control: no-cache` en tête). `response.from_cache` et `response.revalidated` le disent. `Session(cache=False)` le coupe, et un `HttpCache()` peut servir plusieurs sessions. |
+| Cache sur disque | `cache="dossier"` ou `HttpCache("dossier")` écrit le cache dans le format de Chrome (`stealthwright.chrome_cache`) : le cache à blocs de Windows (`index`, `data_0` à `data_3`, `f_xxxxxx` au-delà de 16 Ko) ou le cache « simple » de Linux et macOS (un fichier par entrée), celui que Chrome utilise sur le système, ou celui déjà présent dans le dossier. Chaque entrée a la clé de Chrome, la réponse sérialisée comme Chrome (`net::HttpResponseInfo` : dates, en-têtes, empreinte `Vary` SHA-256, adresse, ALPN) et le corps. `HttpCache.for_profile(user_data_dir)` ouvre le cache d'un profil (celui de `launch_persistent_context`) : la session sert ce que le navigateur a mis en cache (corps gzip, brotli ou zstd décodés) et le navigateur sert ce que la session a mis en cache, vérifié dans les deux sens en HTTP et en HTTPS (DevTools : `fromDiskCache`). Chrome doit être fermé pour écrire ; pendant qu'il tourne, la session garde ses nouvelles réponses en mémoire et les écrit à sa fermeture ou à `cache.flush()` si le navigateur s'est fermé entre-temps. Le corps est écrit décodé (sans `Content-Encoding`, `Content-Length` ajusté), ce que Chrome sert tel quel. |
 | Cookies | Ceux du contexte, dans les deux sens. Un cookie du navigateur part avec les requêtes, un `Set-Cookie` reçu (ou une suppression) arrive dans le navigateur. Sans contexte, ils restent dans `session.cookies`. |
 | Redirections | Suivies une à une comme Chrome : 303 (et 301/302 après un POST) en GET, 307/308 gardent méthode et corps, cookies relus à chaque étape, au plus 20. `response.history` les garde. |
 
@@ -237,12 +238,14 @@ promesse renvoyée se résout normalement.
 - `stealthwright.fingerprint` relève l'écran réel d'un navigateur fenêtré sous Windows seulement ;
   ailleurs, l'empreinte d'un navigateur fenêtré garde l'écran tiré, mais la fenêtre ne dépasse
   jamais sa zone de travail.
-- `stealthwright.http` : une `Session` sans `page=` a son propre cache et ses propres connexions
-  (ceux de Chrome ne sont pas accessibles hors du navigateur) ; le cache sur disque a son propre
-  format, pas celui du cache de Chrome. Quand QUIC a déjà marché pour une origine mais que sa
-  connexion s'est fermée, la requête suivante refait une poignée de main QUIC et ne passe en TCP
-  qu'après 4 fois la durée de la première (entre 0,3 et 2 secondes) si elle échoue, là où Chrome
-  lance les deux en parallèle. La poignée de main d'arrière-plan passe par un callback curl que
+- `stealthwright.http` : une `Session` sans `page=` a ses propres connexions (celles de Chrome
+  ne sont pas accessibles hors du navigateur). Le cache d'un profil ne se partage pas pendant que
+  Chrome tourne : sous Windows, Chrome ouvre les fichiers de son cache pour lui seul (ni lecture
+  ni écriture possibles), et ailleurs il garde l'index en mémoire (lecture seulement) ; pour une
+  requête avec le cache du navigateur pendant qu'il tourne, `page=`. La session n'écrit pas les
+  certificats TLS dans ses entrées (Chrome les sert quand même) ni les entrées partielles
+  (requêtes `Range`), ne fait pas d'éviction sur disque (Chrome la fait à son lancement), et ne
+  met pas à jour l'ordre LRU de Chrome quand elle lit une entrée. La poignée de main d'arrière-plan passe par un callback curl que
   curl_cffi ne gère pas lui-même (posé directement sur le handle). Avec l'API asynchrone sous
   Windows, curl_cffi fait tourner ses sockets dans un thread (Playwright a besoin de la boucle
   Proactor).
@@ -298,12 +301,20 @@ les requêtes ne sont pas retardées et que l'origine reste en TCP ; qu'une alte
 port reçoit bien le paquet Initial QUIC. Pour le cache : réponse fraîche resservie, revalidation par
 304 et ordre des en-têtes conditionnels, modes de `fetch()`, `Vary`, invalidation après un POST,
 cache partagé ou coupé, `stale-while-revalidate` (réponse immédiate, revalidation et cookies en
-arrière-plan), cache sur disque relu par une autre session, éviction et effacement des fichiers,
-et le travail d'arrière-plan de l'API asynchrone. Il
+arrière-plan), et le travail d'arrière-plan de l'API asynchrone ; la course QUIC/TCP quand la
+connexion QUIC d'une origine est perdue (synchrone et asynchrone). Le cache sur disque est vérifié
+dans les deux formats de Chrome : clés (partitions, navigation intersite), relecture par une autre
+session, 304 qui réécrit l'entrée, invalidation, corps de toutes tailles (blocs de 256 o à 4 Ko,
+fichiers au-delà de 16 Ko), clés longues (sur plusieurs blocs ou à part), `Vary` par empreinte,
+et, pour le cache à blocs, les invariants que Chrome vérifie (hachages, chaînes de l'index, listes
+d'éviction et leurs compteurs, cartes d'allocation). Avec un profil Chromium (`launch_persistent_context`),
+la session sert les réponses que le navigateur a mises en cache, puis le navigateur relancé sert,
+sans requête, celles que la session a écrites. Il
 vérifie aussi `Alt-Svc`, et les requêtes `page=` (cookies et cache du navigateur, invisibles pour la
 page). `STEALTHWRIGHT_TEST_NETWORK=1` compare en plus, sur tls.peet.ws, le JA4, l'empreinte HTTP/2 et
-les en-têtes avec ceux du navigateur, et sur fp.impersonate.pro le passage en HTTP/3 (sur la connexion de la
-poignée de main d'arrière-plan) et l'empreinte QUIC.
+les en-têtes avec ceux du navigateur, sur fp.impersonate.pro le passage en HTTP/3 (sur la connexion de la
+poignée de main d'arrière-plan) et l'empreinte QUIC, et le partage du cache avec Chrome en HTTPS
+(cdn.jsdelivr.net : `Vary: Accept-Encoding`, corps brotli, `fromDiskCache` dans DevTools).
 
 `experiments/fp_bisect.py` lance Chrome à la main (sans automatisation pendant le chargement) avec un
 ensemble de switches choisi, et relève le verdict de Fingerprint : c'est ainsi que `MediaRouter` a été
