@@ -27,6 +27,7 @@ BROWSER_CONTEXT = "packages/playwright-core/src/server/browserContext.ts"
 BROWSER_TYPE = "packages/playwright-core/src/server/browserType.ts"
 SCREENSHOTTER = "packages/playwright-core/src/server/screenshotter.ts"
 BINDINGS_CONTROLLER_SOURCE = "packages/playwright-core/src/generated/bindingsControllerSource.ts"
+TRACING = "packages/playwright-core/src/server/trace/recorder/tracing.ts"
 
 
 class PatchError(RuntimeError):
@@ -154,8 +155,12 @@ CREATE_CONTEXTS_METHOD = """\
         if (!this._swEventDomains) {
           this._swEventDomains = new SwEventDomains(
             this._client,
-            (message) => this._page.addConsoleMessage(null, message.type, [], message.location, message.text, Date.now()),
-            (pageError) => this._page.addPageError(pageError.error, pageError.location)
+            (message) => this._page.addConsoleMessage(null, message.type, message.args || [], message.location, message.args ? void 0 : message.text, message.timestamp || Date.now()),
+            (pageError) => this._page.addPageError(pageError.error, pageError.location),
+            (payload, session) => {
+              const frame = payload.auxData?.isDefault ? this._page.frameManager.frame(payload.auxData.frameId) : null;
+              return frame ? new FrameExecutionContext(new CRExecutionContext(session, payload), frame, "main") : null;
+            }
           );
         }
         const wantsConsole = swWantsEvent(this._page, "console");
@@ -183,8 +188,22 @@ function swSetEventInterest(context, event, key, page, enabled) {
     context._swInterest[event].set(key, page);
   else
     context._swInterest[event].delete(key);
-  return Promise.all(context.pages().map((p) => p.delegate._swUpdateEventDomains?.().catch(() => {
-  })));
+  return Promise.all([
+    ...context.pages().map((p) => p.delegate._swUpdateEventDomains?.().catch(() => {
+    })),
+    ...(context.serviceWorkers?.() || []).map((w) => w._swUpdateEventDomains?.().catch(() => {
+    }))
+  ]);
+}
+function swContextWants(context, event) {
+  const interest = context._swInterest?.[event];
+  if (!interest)
+    return false;
+  for (const scope of interest.values()) {
+    if (!scope)
+      return true;
+  }
+  return false;
 }
 function swWantsEvent(page, event) {
   const interest = page.browserContext._swInterest?.[event];
@@ -197,9 +216,37 @@ function swWantsEvent(page, event) {
   return false;
 }
 var swConsoleTypes = { log: "log", info: "info", warning: "warning", error: "error", debug: "debug" };
+// STEALTHWRIGHT_CONSOLE_ARGS=1: console messages with their arguments, from the Runtime domain
+// (about six times the cost of a console call the Console domain has, which a page can time), on
+// a second session of the target so that the driver's own session never enables it.
+var swConsoleArgs = process.env.STEALTHWRIGHT_CONSOLE_ARGS === "1";
+async function swSideSession(session) {
+  const connection = session._connection;
+  if (!connection._swSideBrowser) {
+    connection._swSideBrowser = connection.rootSession.send("Target.attachToBrowserTarget").then(
+      ({ sessionId }) => connection.rootSession.createChildSession(sessionId),
+      (error) => {
+        connection._swSideBrowser = null;
+        throw error;
+      }
+    );
+  }
+  const browser = await connection._swSideBrowser;
+  const { targetInfo } = await session.send("Target.getTargetInfo");
+  const { sessionId } = await browser.send("Target.attachToTarget", { targetId: targetInfo.targetId, flatten: true });
+  return {
+    session: browser.createChildSession(sessionId),
+    close: () => browser.send("Target.detachFromTarget", { sessionId }).catch(() => {
+    }).then(() => browser.disposeChildSession(sessionId))
+  };
+}
 var SwEventDomains = class {
-  constructor(session, onConsole, onPageError) {
+  constructor(session, onConsole, onPageError, contextFor) {
     this._session = session;
+    this._onConsole = onConsole;
+    this._contextFor = contextFor;
+    this._args = null;
+    this._argsGeneration = 0;
     this._console = false;
     this._consoleReady = false;
     this._pageErrors = false;
@@ -212,6 +259,12 @@ var SwEventDomains = class {
         text: m.text,
         location: { url: m.url || "", lineNumber: Math.max((m.line || 1) - 1, 0), columnNumber: Math.max((m.column || 1) - 1, 0) }
       });
+    });
+    // A new main document after Console.enable was sent logs after it: not a replay, even when its
+    // messages come before the response (a navigation to another renderer process answers late).
+    session.on("Page.frameNavigated", (event) => {
+      if (this._console && !event.frame.parentId)
+        this._consoleReady = true;
     });
     session.on("Debugger.paused", (event) => {
       session.send("Debugger.resume").catch(() => {
@@ -227,7 +280,10 @@ var SwEventDomains = class {
   }
   async update(wantsConsole, wantsPageErrors) {
     const promises = [];
-    if (wantsConsole !== this._console) {
+    if (wantsConsole !== this._console && swConsoleArgs && this._contextFor) {
+      this._console = wantsConsole;
+      promises.push(wantsConsole ? this._openArgs() : this._closeArgs());
+    } else if (wantsConsole !== this._console) {
       this._console = wantsConsole;
       this._consoleReady = false;
       if (wantsConsole) {
@@ -256,6 +312,56 @@ var SwEventDomains = class {
       }
     }
     await Promise.all(promises);
+  }
+  async _openArgs() {
+    const generation = ++this._argsGeneration;
+    let side;
+    try {
+      side = await swSideSession(this._session);
+    } catch (e) {
+      return;
+    }
+    if (generation !== this._argsGeneration) {
+      await side.close();
+      return;
+    }
+    this._args = side;
+    const payloads = /* @__PURE__ */ new Map();
+    const contexts = /* @__PURE__ */ new Map();
+    side.session.on("Runtime.executionContextCreated", ({ context }) => payloads.set(context.id, context));
+    side.session.on("Runtime.executionContextDestroyed", ({ executionContextId }) => {
+      payloads.delete(executionContextId);
+      contexts.delete(executionContextId);
+    });
+    side.session.on("Runtime.executionContextsCleared", () => {
+      payloads.clear();
+      contexts.clear();
+    });
+    side.session.on("Runtime.consoleAPICalled", (event) => {
+      const payload = payloads.get(event.executionContextId);
+      if (!payload)
+        return;
+      if (!contexts.has(payload.id))
+        contexts.set(payload.id, this._contextFor(payload, side.session));
+      const context = contexts.get(payload.id);
+      if (!context)
+        return;
+      this._onConsole({
+        type: event.type,
+        args: event.args.map((arg) => createHandle(context, arg)),
+        location: stackTraceToLocation(event.stackTrace),
+        timestamp: event.timestamp
+      });
+    });
+    await side.session.send("Runtime.enable").catch(() => {
+    });
+  }
+  async _closeArgs() {
+    ++this._argsGeneration;
+    const side = this._args;
+    this._args = null;
+    if (side)
+      await side.close();
   }
 };
 """
@@ -585,8 +691,9 @@ def driver_patches(binding_name: str, controller_name: str) -> list[Patch]:
             "          this._swWorkerEventDomains = /* @__PURE__ */ new Map();\n"
             "        const swDomains = new SwEventDomains(\n"
             "          session,\n"
-            "          (message) => this._page.addConsoleMessage(worker, message.type, [], message.location, message.text, Date.now()),\n"
-            "          (pageError) => this._page.addPageError(pageError.error, pageError.location)\n"
+            "          (message) => this._page.addConsoleMessage(worker, message.type, message.args || [], message.location, message.args ? void 0 : message.text, message.timestamp || Date.now()),\n"
+            "          (pageError) => this._page.addPageError(pageError.error, pageError.location),\n"
+            '          (payload, session2) => new ExecutionContext(worker, new CRExecutionContext(session2, payload), "worker")\n'
             "        );\n"
             "        this._swWorkerEventDomains.set(session, swDomains);\n"
             '        void swDomains.update(swWantsEvent(this._page, "console"), swWantsEvent(this._page, "pageError"));\n'
@@ -614,6 +721,16 @@ def driver_patches(binding_name: str, controller_name: str) -> list[Patch]:
             "service worker context discovery",
             CR_SERVICE_WORKER,
             '        session.send("Runtime.runIfWaitingForDebugger").catch((e) => {\n        });\n',
+            '        this._swEventDomains = new SwEventDomains(\n'
+            '          session,\n'
+            '          (message) => {\n'
+            '            if (!process.env.PLAYWRIGHT_DISABLE_SERVICE_WORKER_CONSOLE)\n'
+            '              this.browserContext.emit(BrowserContext.Events.Console, new ConsoleMessage(null, this, message.type, message.args ? void 0 : message.text, message.args || [], message.location, message.timestamp || Date.now()));\n'
+            '          },\n'
+            '          (pageError) => this.browserContext.emit(BrowserContext.Events.PageError, pageError, null),\n'
+            '          (payload, session2) => new ExecutionContext(this, new CRExecutionContext(session2, payload), "worker")\n'
+            '        );\n'
+            '        void this._swUpdateEventDomains();\n'
             '        session.send("Runtime.runIfWaitingForDebugger").catch((e) => {\n        });\n'
             "        void swDiscoverWorkerContext(session).then((delegate) => {\n"
             "          if (!delegate)\n"
@@ -627,6 +744,34 @@ def driver_patches(binding_name: str, controller_name: str) -> list[Patch]:
 
     # Console messages and page errors: Console / Debugger domains, while a client listens.
     patches += [
+        Patch(
+            "event domains of a service worker",
+            CR_SERVICE_WORKER,
+            "      didClose() {\n",
+            "      _swUpdateEventDomains() {\n"
+            '        return this._swEventDomains?.update(swContextWants(this.browserContext, "console"), swContextWants(this.browserContext, "pageError"));\n'
+            "      }\n"
+            "      didClose() {\n",
+        ),
+        # A service worker's errors go to context.on("weberror"), with no page.
+        Patch(
+            "protocol page error without a page",
+            VALIDATOR,
+            '    scheme.BrowserContextPageErrorEvent = tObject({\n      error: tType("SerializedError"),\n      page: tChannel(["Page"]),\n',
+            '    scheme.BrowserContextPageErrorEvent = tObject({\n      error: tType("SerializedError"),\n      page: tOptional(tChannel(["Page"])),\n',
+        ),
+        Patch(
+            "page error without a page (dispatcher)",
+            CONTEXT_DISPATCHER,
+            "            error: serializeError(pageError.error),\n            page: PageDispatcher.from(this, page),\n",
+            "            error: serializeError(pageError.error),\n            page: PageDispatcher.fromNullable(this, page),\n",
+        ),
+        Patch(
+            "page error without a page (tracing)",
+            TRACING,
+            "          pageId: page.guid\n        };\n        this._appendTraceEvent(event);\n      }\n      _temporarilyDisableThrottling(",
+            "          pageId: page?.guid\n        };\n        this._appendTraceEvent(event);\n      }\n      _temporarilyDisableThrottling(",
+        ),
         Patch("event domains helper", CR_PAGE, "function calculateUserAgentMetadata(options) {",
               EVENT_DOMAINS_HELPER + USER_AGENT_HELPER + "function calculateUserAgentMetadata(options) {"),
         Patch(

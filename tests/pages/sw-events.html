@@ -1,0 +1,6 @@
+<!DOCTYPE html>
+<title>service worker events</title>
+<script>
+  window.registration = navigator.serviceWorker.register("/pages/sw-events.js").then(() => navigator.serviceWorker.ready);
+  window.tell = (what) => window.registration.then((r) => r.active.postMessage(what));
+</script>

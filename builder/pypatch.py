@@ -134,6 +134,40 @@ def patch_page_error_subscription(package: Path) -> None:
             raise ClientPatchError(f"validator: {patched} of {len(schemes)} subscription schemes patched")
 
 
+def patch_page_error_without_page(package: Path) -> None:
+    """A service worker's errors reach context.on("weberror") with no page (WebError.page is None)."""
+    with Tree(package / "_impl" / "browser_context.py") as tree:
+        handlers = [n for n in ast.walk(find(tree, "BrowserContext", "__init__"))
+                    if isinstance(n, ast.FunctionDef) and n.name == "on_page_error"]
+        calls = [n for h in handlers for n in ast.walk(h) if isinstance(n, ast.Call)
+                 and ast.unparse(n) == "Page.from_(event['page'])"]
+        if len(calls) != 1:
+            raise ClientPatchError(f"BrowserContext: {len(calls)} page error handlers")
+        replacement = ast.parse("Page.from_nullable(event.get('page'))", mode="eval").body
+        calls[0].func, calls[0].args = replacement.func, replacement.args
+    with Tree(package / "_impl" / "protocol_channels.py") as tree:
+        subscripts = [n for n in ast.walk(find(tree, "BrowserContextChannel", "onPageError"))
+                      if isinstance(n, ast.Dict) for v in n.values if ast.unparse(v) == "event['page']"]
+        if len(subscripts) != 1:
+            raise ClientPatchError(f"BrowserContextChannel.onPageError: {len(subscripts)} page fields")
+        mapping = subscripts[0]
+        index = [ast.unparse(v) for v in mapping.values].index("event['page']")
+        mapping.values[index] = ast.parse("event.get('page')", mode="eval").body
+    with Tree(package / "_impl" / "protocol" / "validator.py") as tree:
+        nodes = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                 and ast.unparse(n.targets[0]) == "scheme['BrowserContextPageErrorEvent']"]
+        if len(nodes) != 1:
+            raise ClientPatchError("validator: no page error event scheme")
+        call = nodes[0].value
+        required = call.args[0]
+        index = [k.value for k in required.keys].index("page")
+        key, value = required.keys.pop(index), required.values.pop(index)
+        if len(call.args) < 2:
+            call.args.append(ast.Dict(keys=[], values=[]))
+        call.args[1].keys.append(key)
+        call.args[1].values.append(value)
+
+
 def patch_source_url(package: Path) -> None:
     """Init scripts read from a file keep no sourceURL comment, which their stack traces would show."""
     with Tree(package / "_impl" / "client_helper.py") as tree:
@@ -177,5 +211,6 @@ def patch_client(root: Path) -> Path:
     package = rename_package(root)
     patch_isolated_context(package)
     patch_page_error_subscription(package)
+    patch_page_error_without_page(package)
     patch_source_url(package)
     return package

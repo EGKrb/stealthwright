@@ -1,5 +1,7 @@
 """Console messages, page errors and exposed functions, without the Runtime domain."""
 
+import os
+
 import pytest
 
 from conftest import HEADLESS
@@ -78,6 +80,85 @@ def test_console_domain_only_while_listening(page, server):
     assert after["console"] < 6, after
 
 
+def test_service_worker_console_and_errors(page, server):
+    """A service worker's console messages and uncaught errors reach the context (its errors as
+    web errors with no page)."""
+    messages, errors, page_messages = [], [], []
+    page.context.on("console", messages.append)
+    page.context.on("weberror", errors.append)
+    page.on("console", page_messages.append)
+    with page.context.expect_event("serviceworker") as worker_info:
+        page.goto(f"{server}/pages/sw-events.html")
+    worker = worker_info.value
+    wait_until(page, lambda: any(m.text == "from the service worker 7" for m in messages))
+    page.evaluate("() => tell('log').then(() => tell('throw'))", isolated_context=False)
+    wait_until(page, lambda: any(m.text == "asked the service worker" for m in messages) and errors)
+    warned = next(m for m in messages if m.text == "asked the service worker")
+    assert warned.type == "warning" and warned.worker == worker and warned.location["url"].endswith("/sw-events.js")
+    assert [e.error.message for e in errors] == ["boom in the service worker"] and errors[0].page is None
+    assert warned in page_messages  # and the pages of its scope, as Playwright routes them
+
+
+CONSOLE_ARGS_SCRIPT = """
+import json, sys
+from stealthwright.sync_api import sync_playwright
+server, channel, headless = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+with sync_playwright() as p:
+    browser = p.chromium.launch(channel=channel, headless=headless)
+    context = browser.new_context()
+    page = context.new_page()
+    messages = []
+    context.on("console", messages.append)
+    page.goto(server + "/pages/events.html")
+    page.evaluate("() => console.log({a: 1}, [1, 2], 'x', 5)", isolated_context=False)
+    page.evaluate("() => console.log('from the isolated world')")
+    page.click("#worker")
+    for _ in range(100):
+        if any(m.worker and m.text.startswith("from the worker") for m in messages):
+            break
+        page.wait_for_timeout(50)
+    values = {id(m): [a.json_value() for a in m.args] for m in messages}  # before the page goes away
+    with context.expect_event("serviceworker"):
+        page.goto(server + "/pages/sw-events.html")
+    for _ in range(100):
+        if any(m.text == "from the service worker 7" for m in messages):
+            break
+        page.wait_for_timeout(50)
+    def value(handle):
+        try:
+            return handle.json_value()
+        except Exception:
+            return "<gone>"
+    out = [{"text": m.text, "type": m.type, "args": values.get(id(m)) or [value(a) for a in m.args], "worker": bool(m.worker)}
+           for m in messages]
+    browser.close()
+print(json.dumps(out))
+"""
+
+
+def test_console_arguments_opt_in(server):
+    """STEALTHWRIGHT_CONSOLE_ARGS=1: the arguments of console messages, as JSHandles, and their
+    text as Playwright gives it, in pages, workers and service workers."""
+    import json
+    import subprocess
+    import sys
+
+    from conftest import CHANNEL
+
+    env = {**os.environ, "STEALTHWRIGHT_CONSOLE_ARGS": "1", "PYTHONIOENCODING": "utf-8"}
+    output = subprocess.run([sys.executable, "-c", CONSOLE_ARGS_SCRIPT, server, CHANNEL, "1" if HEADLESS else "0"],
+                            env=env, capture_output=True, text=True, timeout=120)
+    assert output.returncode == 0, output.stderr
+    messages = json.loads(output.stdout.strip().splitlines()[-1])
+    logged = next(m for m in messages if m["text"] == "{a: 1} [1, 2] x 5")
+    assert logged["args"] == [{"a": 1}, [1, 2], "x", 5] and not logged["worker"]
+    assert not any(m["text"] == "from the isolated world" for m in messages)
+    worker = next(m for m in messages if m["text"].startswith("from the worker"))
+    assert worker["worker"] and worker["args"][0] == "from the worker"
+    service = next(m for m in messages if m["text"] == "from the service worker 7")
+    assert service["worker"] and service["args"] == ["from the service worker", 7]
+
+
 def test_page_errors(page, server):
     errors = []
     page.on("pageerror", errors.append)
@@ -93,6 +174,26 @@ def test_page_errors(page, server):
     boom = next(e for e in errors if e.message == "boom from the page")
     assert boom.name == "TypeError"
     assert "events.html" in boom.stack
+
+
+def test_page_errors_do_not_call_the_page_getters(page, server):
+    """Reading a page error calls none of the getters a page can put on it (stack, message, a
+    Proxy), even while listening; only Chrome's inspector reads name and a stack from the
+    prototype, with Playwright's Runtime domain as well."""
+    errors = []
+    page.on("pageerror", errors.append)
+    page.goto(f"{server}/pages/events.html")
+    page.evaluate("""() => {
+        window.hits = [];
+        const throwLater = (e) => setTimeout(() => { throw e; });
+        const own = new TypeError("own getters");
+        Object.defineProperty(own, "stack", { get() { hits.push("stack"); return "S"; } });
+        Object.defineProperty(own, "message", { get() { hits.push("message"); return "M"; } });
+        throwLater(own);
+        throwLater(new Proxy(new Error("proxy"), { get(t, k) { hits.push("proxy " + String(k)); return Reflect.get(t, k); } }));
+    }""", isolated_context=False)
+    wait_until(page, lambda: len(errors) == 2)
+    assert page.evaluate("hits", isolated_context=False) == []
 
 
 def test_expect_page_error(page, server):

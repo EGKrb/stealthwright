@@ -201,6 +201,34 @@ HAS_SIGNED_CERTIFICATE_TIMESTAMPS = 1 << 21
 HAS_EXTRA_FLAGS = 1 << 31
 EXTRA_HAS_ORIGINAL_RESPONSE_TIME = 1 << 2
 VARY_SHA256 = 1
+# net::SSLConnectionStatus: the protocol version above bit 20, the cipher suite below bit 16.
+SSL_CONNECTION_VERSION_SHIFT = 20
+SSL_CONNECTION_VERSIONS = {"TLSv1": 3, "TLSv1.1": 4, "TLSv1.2": 5, "TLSv1.3": 6, "QUIC": 7}
+# The cipher suites Chrome offers, by IANA name and by OpenSSL name.
+CIPHER_SUITES = {
+    "TLS_AES_128_GCM_SHA256": 0x1301, "TLS_AES_256_GCM_SHA384": 0x1302, "TLS_CHACHA20_POLY1305_SHA256": 0x1303,
+    "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256": 0xC02B, "ECDHE-ECDSA-AES128-GCM-SHA256": 0xC02B,
+    "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256": 0xC02F, "ECDHE-RSA-AES128-GCM-SHA256": 0xC02F,
+    "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384": 0xC02C, "ECDHE-ECDSA-AES256-GCM-SHA384": 0xC02C,
+    "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384": 0xC030, "ECDHE-RSA-AES256-GCM-SHA384": 0xC030,
+    "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256": 0xCCA9, "ECDHE-ECDSA-CHACHA20-POLY1305": 0xCCA9,
+    "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256": 0xCCA8, "ECDHE-RSA-CHACHA20-POLY1305": 0xCCA8,
+    "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA": 0xC013, "ECDHE-RSA-AES128-SHA": 0xC013,
+    "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA": 0xC014, "ECDHE-RSA-AES256-SHA": 0xC014,
+    "TLS_RSA_WITH_AES_128_GCM_SHA256": 0x009C, "AES128-GCM-SHA256": 0x009C,
+    "TLS_RSA_WITH_AES_256_GCM_SHA384": 0x009D, "AES256-GCM-SHA384": 0x009D,
+    "TLS_RSA_WITH_AES_128_CBC_SHA": 0x002F, "AES128-SHA": 0x002F,
+    "TLS_RSA_WITH_AES_256_CBC_SHA": 0x0035, "AES256-SHA": 0x0035,
+}
+
+
+def ssl_connection_status(version: str, cipher: str) -> int:
+    """The SSLConnectionStatus of a protocol version and cipher suite, as curl names them (0 if
+    one is unknown)."""
+    if version not in SSL_CONNECTION_VERSIONS or cipher not in CIPHER_SUITES:
+        return 0
+    return SSL_CONNECTION_VERSIONS[version] << SSL_CONNECTION_VERSION_SHIFT | CIPHER_SUITES[cipher]
+
 # HttpConnectionInfo values by ALPN.
 CONNECTION_INFO = {"http/1.1": 1, "h2": 4, "h3": 40}
 # curl's CURLINFO_HTTP_VERSION values by ALPN, and back.
@@ -220,7 +248,8 @@ class StoredResponse:
     def __init__(self, key: str, status: int, reason: str, headers: List[Tuple[str, str]], body: bytes,
                  request_time: float, response_time: float, vary: Optional[bytes] = None,
                  alpn: str = "h2", remote: Tuple[str, int] = ("", 0), truncated: bool = False,
-                 vary_kind: Optional[int] = None):
+                 vary_kind: Optional[int] = None, certificates: Sequence[bytes] = (), cert_status: int = 0,
+                 connection_status: int = 0):
         self.key = key
         self.status = status
         self.reason = reason
@@ -233,6 +262,10 @@ class StoredResponse:
         self.alpn = alpn
         self.remote = remote
         self.truncated = truncated
+        # The server's certificate chain (DER, the leaf first), as net::SSLInfo keeps it.
+        self.certificates = list(certificates)
+        self.cert_status = cert_status
+        self.connection_status = connection_status
 
     @property
     def url(self) -> str:
@@ -253,6 +286,10 @@ class StoredResponse:
             flags |= WAS_ALPN | HAS_ALPN_NEGOTIATED_PROTOCOL
         if self.truncated:
             flags |= TRUNCATED
+        if self.certificates:
+            flags |= HAS_CERT | HAS_CERT_STATUS
+            if self.connection_status:
+                flags |= HAS_SSL_CONNECTION_STATUS
         pickle = _PickleWriter()
         pickle.uint32(flags)
         pickle.int64(chrome_time(self.request_time))
@@ -261,6 +298,13 @@ class StoredResponse:
         lines = [status_line] + [f"{name}:{value}" for name, value in self.headers
                                  if name.lower() not in TRANSIENT_HEADERS]
         pickle.string(("\0".join(lines) + "\0\0").encode("latin-1", "replace"))
+        if self.certificates:  # X509Certificate::Persist, then the rest of SSLInfo
+            pickle.int(len(self.certificates))
+            for certificate in self.certificates:
+                pickle.string(certificate)
+            pickle.uint32(self.cert_status)
+            if self.connection_status:
+                pickle.uint32(self.connection_status)  # an int in Chrome, same bytes
         if self.vary is not None:
             pickle.int(VARY_SHA256)
             pickle.payload += self.vary
@@ -292,15 +336,15 @@ class StoredResponse:
         for line in lines[1:]:
             name, _, value = line.partition(":")
             headers.append((name.strip(), value.strip()))
+        certificates, cert_status, connection_status = [], 0, 0
         if flags & HAS_CERT:
-            for _ in range(pickle.int()):
-                pickle.string()
+            certificates = [pickle.string() for _ in range(pickle.int())]
         if flags & HAS_CERT_STATUS:
-            pickle.uint32()
+            cert_status = pickle.uint32()
         if flags & HAS_SECURITY_BITS:
             pickle.int()
         if flags & HAS_SSL_CONNECTION_STATUS:
-            pickle.int()
+            connection_status = pickle.int() & 0xFFFFFFFF
         if flags & HAS_SIGNED_CERTIFICATE_TIMESTAMPS:
             raise ValueError("signed certificate timestamps")  # not written by current Chrome
         vary, vary_kind = None, None
@@ -316,7 +360,8 @@ class StoredResponse:
         if not alpn:
             alpn = {4: "h2", 40: "h3"}.get(connection, "http/1.1")
         return cls(key, status, reason, headers, body, request_time, response_time, vary=vary, alpn=alpn,
-                   remote=(host, port), truncated=bool(flags & TRUNCATED), vary_kind=vary_kind)
+                   remote=(host, port), truncated=bool(flags & TRUNCATED), vary_kind=vary_kind,
+                   certificates=certificates, cert_status=cert_status, connection_status=connection_status)
 
     def vary_matches(self, request_headers: Any) -> bool:
         """HttpVaryData::MatchesRequest for an entry Chrome wrote."""
@@ -706,7 +751,7 @@ class _Operation:
         self.set_field({"sizes": 268, "heads": 288, "tails": 308}[kind] + 4 * list_id, value,
                        "<I" if kind != "sizes" else "<i")
 
-    def insert(self, node: _Node, list_id: int) -> None:
+    def insert(self, node: _Node, list_id: int, modified: bool = True) -> None:
         """Rankings::Insert: at the head of the list."""
         head = self.lru("heads", list_id)
         if head:
@@ -718,7 +763,9 @@ class _Operation:
         if not tail or tail == node.address:
             self.set_lru("tails", list_id, node.address)
             node.next = node.address
-        node.last_used = node.last_modified = chrome_time()
+        node.last_used = chrome_time()
+        if modified:
+            node.last_modified = node.last_used
         self.set_lru("sizes", list_id, self.lru("sizes", list_id) + 1)
 
     def remove(self, node: _Node, list_id: int) -> None:
@@ -842,19 +889,35 @@ class BlockfileCache:
         except (OSError, ValueError):
             return 0
 
-    def get(self, key: str) -> Optional[StoredResponse]:
+    def get(self, key: str, touch: bool = True) -> Optional[StoredResponse]:
+        """The entry for key. Opening it counts as a use, as in Chrome (touch, when no Chrome has
+        the cache open): its reuse count goes up and it goes to the head of its eviction list."""
         try:
-            with self._open(False) as operation:
+            with self._open(touch and self.writable()) as operation:
                 entry, _ = operation.find(key.encode())
                 if entry is None or entry.state != ENTRY_NORMAL or entry.flags & PARENT_ENTRY:
                     return None
                 info = operation.read(entry.data_addr[0], entry.data_size[0])
                 body = operation.read(entry.data_addr[1], entry.data_size[1])
+                if operation.write_mode and entry.rankings_node:
+                    self._use(operation, entry)
             if len(body) != entry.data_size[1]:
                 return None
             return StoredResponse.from_streams(key, info, body)
         except (OSError, ValueError, struct.error):
             return None  # being written by Chrome, or not a response
+
+    @staticmethod
+    def _use(operation: _Operation, entry: _Entry) -> None:
+        """Eviction::OnOpenEntryV2 (one more use: the list of entries used once, then of those
+        used often, from the tenth) and Eviction::UpdateRank (the head of its list, last_used now)."""
+        before = _list_for(entry.reuse_count, entry.state)
+        if entry.reuse_count < 0x7FFFFFFF:
+            entry.reuse_count += 1
+            operation.write(entry.address, entry.pack())
+        node = operation.node(entry.rankings_node)
+        operation.remove(node, before)
+        operation.insert(node, _list_for(entry.reuse_count, entry.state), modified=False)
 
     def put(self, response: StoredResponse) -> None:
         key = response.key.encode()
@@ -923,6 +986,23 @@ class BlockfileCache:
     def delete(self, key: str) -> bool:
         with self._open(True) as operation:
             return self._delete(operation, key.encode())
+
+    def trim(self, target: int) -> int:
+        """Evict entries until the cache holds at most target bytes, the least recently used
+        first (the oldest tail of the eviction lists); the number evicted."""
+        evicted = 0
+        with self._open(True) as operation:
+            while operation.field(48, "<q") > target:
+                tails = [operation.lru("tails", list_id) for list_id in (NO_USE, LOW_USE, HIGH_USE)]
+                nodes = [operation.node(tail) for tail in tails if tail]
+                if not nodes:
+                    break
+                oldest = min(nodes, key=lambda node: node.last_used)
+                entry = operation.entry(oldest.contents)
+                if not entry.valid() or not self._delete(operation, operation.key(entry)):
+                    break
+                evicted += 1
+        return evicted
 
     def keys(self) -> List[str]:
         found: List[str] = []
@@ -1057,11 +1137,20 @@ class SimpleCache:
             return None
         return stored_key, stream0, stream1
 
-    def get(self, key: str) -> Optional[StoredResponse]:
+    def get(self, key: str, touch: bool = True) -> Optional[StoredResponse]:
+        """The entry for key. Opening it counts as a use (touch, when no Chrome has the profile
+        open): the times of its file, from which Chrome's index takes its last use when rebuilt."""
         raw = key.encode()
         try:
-            found = self._read(self._path(raw), raw)
-            return StoredResponse.from_streams(key, found[1], found[2]) if found else None
+            path = self._path(raw)
+            found = self._read(path, raw)
+            if not found:
+                return None
+            if touch and self.writable():
+                with self._lock:
+                    os.utime(path)
+                    self._forget_index()
+            return StoredResponse.from_streams(key, found[1], found[2])
         except (OSError, ValueError, struct.error):
             return None
 
@@ -1089,6 +1178,28 @@ class SimpleCache:
                     os.remove(f"{path[:-2]}_{index}")
             os.replace(temporary, path)
             self._forget_index()
+
+    def trim(self, target: int) -> int:
+        """Evict entries until their files hold at most target bytes, the least recently used
+        first: by modification time, which get() sets on use (any read of a file may move its
+        access time, so it says nothing here); the number evicted."""
+        with self._lock:
+            files = []
+            for name in self._files():
+                with suppress(OSError):
+                    info = os.stat(os.path.join(self.directory, name))
+                    files.append((info.st_mtime, info.st_size, name))
+            total, evicted = sum(size for _, size, _ in files), 0
+            for _, size, name in sorted(files):
+                if total <= target:
+                    break
+                for suffix in ("0", "1", "s"):
+                    with suppress(OSError):
+                        os.remove(os.path.join(self.directory, f"{name[:-2]}_{suffix}"))
+                total, evicted = total - size, evicted + 1
+            if evicted:
+                self._forget_index()
+            return evicted
 
     def delete(self, key: str) -> bool:
         raw = key.encode()

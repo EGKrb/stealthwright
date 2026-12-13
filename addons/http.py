@@ -54,7 +54,7 @@ from . import chrome_cache
 try:
     from curl_cffi import Curl
     from curl_cffi import requests as curl_requests
-    from curl_cffi.const import CurlOpt
+    from curl_cffi.const import CurlInfo, CurlOpt
     from curl_cffi.requests import impersonate as curl_impersonate
 except ModuleNotFoundError as error:  # pragma: no cover
     if error.name != "curl_cffi":
@@ -407,6 +407,10 @@ class CacheEntry:
         self.stored = stored  # as read from a Chrome cache
         self.on_disk = stored is not None
         self.remote: Tuple[str, int] = stored.remote if stored is not None else ("", 0)
+        # The certificate chain and connection status (net::SSLConnectionStatus) of the response.
+        self.certificates: List[bytes] = list(stored.certificates) if stored is not None else []
+        self.cert_status = stored.cert_status if stored is not None else 0
+        self.connection_status = stored.connection_status if stored is not None else 0
 
     @classmethod
     def from_response(cls, key: str, response: Any, vary: Dict[str, Optional[str]], request_time: float,
@@ -415,6 +419,12 @@ class CacheEntry:
         entry = cls(key, response.url or key, response.status_code, response.reason, curl_requests.Headers(headers),
                     response.http_version, vary, request_time, response_time, content=response.content or b"")
         entry.remote = (getattr(response, "primary_ip", "") or "", getattr(response, "primary_port", 0) or 0)
+        tls = getattr(response, "tls", None)
+        if tls:
+            entry.certificates = list(tls[0])
+            if tls[1]:  # QUIC carries TLS 1.3, which net names apart
+                version = "QUIC" if response.http_version == HTTP3 else tls[1][0]
+                entry.connection_status = chrome_cache.ssl_connection_status(version, tls[1][1])
         return entry
 
     @classmethod
@@ -445,7 +455,8 @@ class CacheEntry:
         return chrome_cache.StoredResponse(self.key, self.status_code, self.reason or "", headers, self.content,
                                            self.request_time, self.response_time, vary=vary,
                                            alpn=chrome_cache.ALPN_BY_HTTP_VERSION.get(self.http_version, "http/1.1"),
-                                           remote=self.remote)
+                                           remote=self.remote, certificates=self.certificates,
+                                           cert_status=self.cert_status, connection_status=self.connection_status)
 
     @property
     def size(self) -> int:
@@ -501,6 +512,32 @@ class CacheEntry:
         normalize = lambda value: " ".join(value.split()) if value else None  # noqa: E731
         return all(normalize(_header(request_headers, name)) == normalize(value) for name, value in self.vary.items())
 
+    def byte_range(self, header: Optional[str]) -> Optional[Tuple[int, int]]:
+        """The first and last byte of a single satisfiable "bytes=" range of the stored body, if
+        it can be served from it: a complete 200 without Content-Encoding (a range counts the
+        bytes as sent, and the body is kept decoded)."""
+        encoding = (_first(self.headers, "content-encoding") or "identity").strip().lower()
+        if not header or self.status_code != 200 or encoding != "identity":
+            return None
+        unit, _, spec = header.strip().partition("=")
+        if unit.strip().lower() != "bytes" or "," in spec:
+            return None
+        first, _, last = spec.strip().partition("-")
+        total = len(self.content)
+        try:
+            if not first.strip():  # the last n bytes
+                count = int(last)
+                if count <= 0 or total == 0:
+                    return None
+                return max(0, total - count), total - 1
+            start = int(first)
+            end = int(last) if last.strip() else total - 1
+        except ValueError:
+            return None
+        if start < 0 or start >= total or end < start:
+            return None
+        return start, min(end, total - 1)
+
     def response(self) -> Any:
         """The stored response, as a curl_cffi Response."""
         response = curl_requests.Response()
@@ -527,10 +564,16 @@ class HttpCache:
     Chrome has it open, the disk is only read and new responses stay in memory until flush().
     None keeps the cache in memory. One cache can serve several sessions:
     Session(context, cache=shared_cache).
+    max_bytes: the most the responses kept in memory may take.
+    max_disk_bytes: the most the disk may hold; beyond it the least recently used entries are
+    evicted (down to 90 %). None (the default) evicts nothing, which leaves a profile's cache to
+    the Chrome that owns it.
     """
 
-    def __init__(self, directory: Union[str, "os.PathLike[str]", None] = None, max_bytes: int = 64 * 1024 * 1024):
+    def __init__(self, directory: Union[str, "os.PathLike[str]", None] = None, max_bytes: int = 64 * 1024 * 1024,
+                 max_disk_bytes: Optional[int] = None):
         self.max_bytes = max_bytes
+        self.max_disk_bytes = max_disk_bytes
         self.directory = os.fspath(directory) if directory is not None else None
         self.disk = chrome_cache.open_cache(self.directory) if self.directory is not None else None
         self._entries: "OrderedDict[str, List[CacheEntry]]" = OrderedDict()
@@ -573,6 +616,8 @@ class HttpCache:
             return False
         try:
             self.disk.put(entry.to_stored())
+            if self.max_disk_bytes is not None and self.disk.size > self.max_disk_bytes:
+                self.disk.trim(self.max_disk_bytes * 9 // 10)
         except OSError:
             return False
         entry.on_disk = True
@@ -670,8 +715,20 @@ class HttpCache:
         return response
 
     @staticmethod
-    def serve(entry: CacheEntry) -> Any:
-        return entry.response()
+    def serve(entry: CacheEntry, byte_range: Optional[str] = None) -> Any:
+        """The stored response, or the range of it a Range header asks for (a 206)."""
+        response = entry.response()
+        span = entry.byte_range(byte_range) if byte_range is not None else None
+        if span is not None:  # PartialData::FixResponseHeaders
+            start, end = span
+            total = len(response.content)
+            headers = [(k, v) for k, v in response.headers.multi_items()
+                       if k.lower() not in ("content-length", "content-range")]
+            headers += [("Content-Range", f"bytes {start}-{end}/{total}"), ("Content-Length", str(end - start + 1))]
+            response.headers = curl_requests.Headers(headers)
+            response.status_code, response.reason = 206, "Partial Content"
+            response.content = response.content[start:end + 1]
+        return response
 
     def invalidate(self, url: str, response: Any = None, partition: Optional[Tuple[str, str, bool]] = None) -> None:
         """Forget url after an unsafe request to it, and the same-origin Location / Content-Location."""
@@ -913,32 +970,93 @@ def _progress_callback(stop: Any) -> Any:
         return None
 
 
+TLS_LINE = re.compile(rb"SSL connection using (TLSv1(?:\.[0-3])?) / ([A-Z0-9_-]+)")
+
+
 class _Curl(Curl):
     """A curl handle that also takes the callbacks of the background jobs (curl_cffi only sets
-    the function pointers it knows)."""
+    the function pointers it knows), and reads the TLS parameters of a new connection to an
+    origin its owner wants them for (curl gives them only in its verbose text)."""
+
+    tls_wanted: Any = None
+    tls_line: Optional[Tuple[str, str]] = None
 
     def setopt(self, option: Any, value: Any) -> Any:
         if option in (CurlOpt.PREREQFUNCTION, CurlOpt.XFERINFOFUNCTION):
             from curl_cffi._wrapper import lib
             return lib._curl_easy_setopt(self._curl, option, value)
+        if option == CurlOpt.URL:
+            self.tls_line = None
+            url = value.decode("latin-1") if isinstance(value, bytes) else str(value)
+            if self.tls_wanted is not None and self.tls_wanted(url):
+                super().setopt(CurlOpt.VERBOSE, 1)
+                super().setopt(CurlOpt.DEBUGFUNCTION, self._tls_text)
         return super().setopt(option, value)
 
+    def _tls_text(self, kind: int, text: bytes) -> None:
+        if kind == 0 and text.startswith(b"SSL connection using "):
+            found = TLS_LINE.match(text)
+            if found:
+                self.tls_line = (found.group(1).decode(), found.group(2).decode())
 
-def _own(curl: Any) -> Any:
+
+def _certificates(curl: Any) -> List[bytes]:
+    """The server's certificate chain (DER) if the last transfer set up its connection
+    (CURLOPT_CERTINFO; a reused connection gives none). Read from the structure itself:
+    Curl.getinfo would free it as a list."""
+    try:
+        from curl_cffi._wrapper import ffi, lib
+        pointer = ffi.new("void **")
+        if curl is None or curl._curl is None or lib.curl_easy_getinfo(curl._curl, CurlInfo.CERTINFO, pointer) != 0 \
+                or pointer[0] == ffi.NULL:
+            return []
+        count = ffi.cast("int *", pointer[0])[0]
+        lists = ffi.cast("struct curl_slist ***", ffi.cast("char *", pointer[0]) + ffi.sizeof("void *"))[0]
+        chain = []
+        for index in range(count):
+            node = lists[index]
+            while node != ffi.NULL:
+                line = ffi.string(node.data)
+                if line.startswith(b"Cert:"):
+                    pem = b"".join(part for part in line[5:].splitlines() if part and not part.startswith(b"-----"))
+                    chain.append(base64.b64decode(pem))
+                node = node.next
+        return chain
+    except Exception:  # noqa: BLE001 - no certificates is what a reused connection gives too
+        return []
+
+
+class _TlsResponse(curl_requests.Response):
+    """A response that keeps what the handle knows of its TLS connection, read before the
+    handle is reset."""
+
+    def __init__(self, curl: Any = None, request: Any = None):
+        super().__init__(curl, request)
+        self.certificates = _certificates(curl) if curl is not None else []
+        self.tls_line = getattr(curl, "tls_line", None)
+
+
+def _own(curl: Any, owner: Any = None) -> Any:
     if type(curl) is Curl:
         curl.__class__ = _Curl
+    if owner is not None and isinstance(curl, _Curl):
+        curl.tls_wanted = owner._tls_wanted
     return curl
 
 
-def _sync_session(**arguments: Any) -> Any:
+def _sync_session(owner: Any = None, **arguments: Any) -> Any:
     session = curl_requests.Session(use_thread_local_curl=False, **arguments)
-    _own(session.curl)
+    _own(session.curl, owner)
     return session
 
 
 class _AsyncCurlSession(curl_requests.AsyncSession):
+    def __init__(self, *, owner: Any = None, **arguments: Any):
+        super().__init__(**arguments)
+        self.owner = owner
+
     async def pop_curl(self) -> Any:
-        return _own(await super().pop_curl())
+        return _own(await super().pop_curl(), self.owner)
 
 
 def _slist(entries: Sequence[str]) -> Any:
@@ -984,6 +1102,9 @@ class _Base:
         self.http3 = bool(http3) and proxy is None  # Chrome leaves QUIC off behind a proxy
         self._closing = False
         self._slists: Dict[Any, Any] = {}
+        # The certificate chain and TLS parameters of each HTTPS origin, for the cache entries
+        # (curl gives them only on a new connection).
+        self._tls: Dict[str, Tuple[List[bytes], Optional[Tuple[str, str]]]] = {}
 
     @property
     def impersonate(self) -> str:
@@ -994,8 +1115,10 @@ class _Base:
         TCP ones stay for the requests that go back to TCP, as in Chrome)."""
         self._timeout = options.get("timeout", 30)
         tcp = {"impersonate": self.impersonate, "proxy": _proxy_url(proxy), "default_headers": False,
-               "discard_cookies": True, "allow_redirects": False, **options}
-        self._quic_curl_base = {**QUIC_OPTIONS, **(options.get("curl_options") or {})}
+               "discard_cookies": True, "allow_redirects": False, "response_class": _TlsResponse, **options}
+        if self.cache is not None:  # the certificates go in the cache entries, as Chrome's
+            tcp["curl_options"] = {CurlOpt.CERTINFO: 1, **(options.get("curl_options") or {})}
+        self._quic_curl_base = {**QUIC_OPTIONS, **(tcp.get("curl_options") or {})}
         return tcp, {**tcp, "curl_options": dict(self._quic_curl_base)}
 
     def _connect_to(self, entries: Sequence[str]) -> Any:
@@ -1004,6 +1127,24 @@ class _Base:
         if key not in self._slists:
             self._slists[key] = _slist(entries)
         return self._slists[key]
+
+    def _tls_wanted(self, url: str) -> bool:
+        """Whether a new connection to url should give its TLS parameters (its origin has none yet)."""
+        return self.cache is not None and url.startswith("https:") and \
+            (self._tls.get(_origin(url)) or ([], None))[1] is None
+
+    def _note_tls(self, url: str, response: Any) -> None:
+        """Keep what a new connection gave, and give the response its origin's TLS state."""
+        if not url.startswith("https:") or response is None:
+            return
+        origin = _origin(url)
+        chain, line = getattr(response, "certificates", None) or [], getattr(response, "tls_line", None)
+        known = self._tls.get(origin)
+        if chain:  # ("", "") once a new connection said nothing of its parameters: not asked again
+            self._tls[origin] = (chain, line or (known[1] if known and known[1] else ("", "")))
+        elif line and known:
+            self._tls[origin] = (known[0], line)
+        response.tls = self._tls.get(origin)
 
     def _connect_entry(self, url: str) -> Optional[str]:
         """The CONNECT_TO entry that sends url's QUIC connections to its Alt-Svc endpoint."""
@@ -1089,6 +1230,8 @@ class _Base:
         elif cache == "no-cache":
             values["Cache-Control"] = "max-age=0"
         values.update(conditional or {})
+        if any(name.lower() == "range" for name in extra or {}):
+            values["Accept-Encoding"] = "identity"  # Fetch: a range of the bytes as they are
         if referer and (method not in ("GET", "HEAD") or (not navigate and _origin(url) != _origin(referer))):
             values["Origin"] = _origin(referer)
         known = {name.lower(): name for name in values}
@@ -1104,6 +1247,8 @@ class _Base:
                 headers.update({k: v for k, v in added.items() if v is not None})
             elif values.get(name) is not None:
                 headers[name] = values[name]  # type: ignore[assignment]
+        for name in [name for name in headers if name.lower() == "range"]:
+            headers[name] = headers.pop(name)  # last, where Chrome's cache puts it back
         if content_type == SUPPRESS:
             headers["Content-Type"] = None  # type: ignore[assignment]  # "Content-Type:" takes curl's away
         return headers
@@ -1132,7 +1277,7 @@ class _Base:
         if cache != "default" or not headers:
             return cache
         names = {name.lower() for name in headers}
-        if names & {"if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range", "range"}:
+        if names & {"if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range"}:
             return "no-store"  # the caller validates: the cache stays out (Fetch, Chrome)
         directives = _directives([v for k, v in headers.items() if k.lower() in ("cache-control", "pragma")])
         if "no-store" in directives:
@@ -1154,6 +1299,10 @@ class _Base:
         entry = self.cache.get(url, headers, partition)
         if entry is None:
             return None, None, False
+        byte_range = _header(headers, "range")
+        if byte_range is not None:  # served from a complete entry, fresh, as Chrome (PartialData)
+            usable = policy == "force-cache" or (policy == "default" and entry.fresh())
+            return (entry, None, False) if usable and entry.byte_range(byte_range) else (None, None, False)
         if policy == "force-cache" or (policy == "default" and entry.fresh()):
             return entry, None, False
         if policy == "default" and entry.stale_while_revalidate():
@@ -1205,6 +1354,7 @@ class _Base:
                 partition: Optional[Tuple[str, str, bool]] = None) -> Any:
         """Alt-Svc and the cache after a response from the network."""
         response.from_cache = response.revalidated = response.stale = False
+        self._note_tls(response.url or url, response)
         if h3 and response.http_version == HTTP3:
             self.alt_svc.worked(url)
         self.alt_svc.update(url, response.headers.get("alt-svc"))
@@ -1266,7 +1416,7 @@ class Session(_Base):
         tcp, self._quic_arguments = self._curl_arguments(proxy, options)
         self._tcp_options = {k: v for k, v in options.items() if k in ("timeout", "verify")}
         # One handle, used under a lock: the background revalidations go on its connections.
-        self.curl = _sync_session(**tcp)
+        self.curl = _sync_session(self, **tcp)
         self._curl_lock = threading.Lock()
         # QUIC connections, by origin: each on its own handle, where its background handshake left it.
         self.quic: Dict[Tuple[str, int], Any] = {}
@@ -1334,7 +1484,7 @@ class Session(_Base):
     def _quic_session(self, key: Tuple[str, int]) -> Tuple[Any, threading.Lock]:
         with self._guard:
             if key not in self.quic:
-                self.quic[key] = _sync_session(**self._quic_arguments)
+                self.quic[key] = _sync_session(self, **self._quic_arguments)
                 self._quic_locks[key] = threading.Lock()
             return self.quic[key], self._quic_locks[key]
 
@@ -1353,9 +1503,10 @@ class Session(_Base):
                 options.update({CurlOpt.NOPROGRESS: 0, CurlOpt.XFERINFOFUNCTION: self._progress[1]})
             session.curl_options = options
             try:
-                session.request("GET", url, **send)
+                self._note_tls(url, session.request("GET", url, **send))
                 return True
             except curl_requests.exceptions.RequestException as error:
+                self._note_tls(url, getattr(error, "response", None))
                 return int(getattr(error, "code", 0) or 0) == 42  # stopped once connected
             finally:
                 session.curl_options = saved
@@ -1503,7 +1654,7 @@ class Session(_Base):
             partition = cache_partition(url, mode, referer)
             entry, conditional, background = self._lookup(method, url, request_headers, policy, options, partition)
             if entry is not None and (conditional is None or background):
-                response = self.cache.serve(entry)  # type: ignore[union-attr]
+                response = self.cache.serve(entry, _header(request_headers, "range"))  # type: ignore[union-attr]
                 if background:  # stale-while-revalidate: served now, revalidated behind
                     response.stale = True
                     revalidation = self._headers(method, url, mode, referer, content_type, headers, cookies, site,
@@ -1602,7 +1753,7 @@ class AsyncSession(_Base):
         self.context = context
         self.cookies = CookieJar()
         tcp, self._quic_arguments = self._curl_arguments(proxy, options)
-        self.curl = _AsyncCurlSession(**tcp)
+        self.curl = _AsyncCurlSession(owner=self, **tcp)
         self.quic: Optional[Any] = None  # QUIC connections, created for the first origin over HTTP/3
         self._quic_probe: Optional[Any] = None  # background handshakes, on the same connection pool
         self._quic_entries: Dict[Tuple[str, int], str] = {}
@@ -1666,7 +1817,7 @@ class AsyncSession(_Base):
 
     def _quic_session(self) -> Any:
         if self.quic is None:
-            self.quic = _AsyncCurlSession(**self._quic_arguments)
+            self.quic = _AsyncCurlSession(owner=self, **self._quic_arguments)
         return self.quic
 
     def _entries(self, url: str) -> List[str]:
@@ -1684,9 +1835,10 @@ class AsyncSession(_Base):
             options.update({CurlOpt.NOPROGRESS: 0, CurlOpt.XFERINFOFUNCTION: self._progress[1]})
         session.curl_options = options
         try:
-            await session.request("GET", url, **send)
+            self._note_tls(url, await session.request("GET", url, **send))
             return True
         except curl_requests.exceptions.RequestException as error:
+            self._note_tls(url, getattr(error, "response", None))
             return int(getattr(error, "code", 0) or 0) == 42
 
     def _job(self, kind: str, url: str, target: Any) -> _Job:
@@ -1711,7 +1863,7 @@ class AsyncSession(_Base):
         try:
             quic = self._quic_session()
             if self._quic_probe is None:
-                self._quic_probe = _AsyncCurlSession(async_curl=quic.acurl, **self._quic_arguments)
+                self._quic_probe = _AsyncCurlSession(owner=self, async_curl=quic.acurl, **self._quic_arguments)
             started = time.monotonic()
             ok = await self._connect_only(self._quic_probe, url, self._quic_curl_options(self._entries(url)),
                                           http_version="v3only", timeout=(QUIC_PROBE_TIMEOUT, 1.0))
@@ -1730,7 +1882,7 @@ class AsyncSession(_Base):
         ok = False
         try:
             if self._tcp_probe is None:
-                self._tcp_probe = _AsyncCurlSession(async_curl=self.curl.acurl, **self._tcp_arguments)
+                self._tcp_probe = _AsyncCurlSession(owner=self, async_curl=self.curl.acurl, **self._tcp_arguments)
             send = self._send_options(url, {}, dict(self._tcp_options))
             ok = await self._connect_only(self._tcp_probe, url, dict(self.curl.curl_options), **send)
         finally:
@@ -1800,7 +1952,7 @@ class AsyncSession(_Base):
             partition = cache_partition(url, mode, referer)
             entry, conditional, background = self._lookup(method, url, request_headers, policy, options, partition)
             if entry is not None and (conditional is None or background):
-                response = self.cache.serve(entry)  # type: ignore[union-attr]
+                response = self.cache.serve(entry, _header(request_headers, "range"))  # type: ignore[union-attr]
                 if background:
                     response.stale = True
                     revalidation = self._headers(method, url, mode, referer, content_type, headers, cookies, site,

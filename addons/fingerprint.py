@@ -38,6 +38,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -295,13 +296,154 @@ def _windows_screen() -> Optional[Dict[str, Any]]:
     }
 
 
+def _x11_screen() -> Optional[Dict[str, Any]]:
+    """The primary monitor (XRandR), its work area (_NET_WORKAREA) and Chrome's scale (Xft.dpi / 96),
+    in CSS pixels, as Chrome on X11 (and XWayland) sees them."""
+    import ctypes
+    import ctypes.util
+
+    if not os.environ.get("DISPLAY"):
+        return None
+    x11 = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    display = x11.XOpenDisplay(None)
+    if not display:
+        return None
+    try:
+        for name, restype, argtypes in (
+                ("XDefaultScreen", ctypes.c_int, [ctypes.c_void_p]),
+                ("XDisplayWidth", ctypes.c_int, [ctypes.c_void_p, ctypes.c_int]),
+                ("XDisplayHeight", ctypes.c_int, [ctypes.c_void_p, ctypes.c_int]),
+                ("XRootWindow", ctypes.c_ulong, [ctypes.c_void_p, ctypes.c_int]),
+                ("XResourceManagerString", ctypes.c_char_p, [ctypes.c_void_p]),
+                ("XInternAtom", ctypes.c_ulong, [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]),
+                ("XGetWindowProperty", ctypes.c_int, [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long,
+                                                      ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+                                                      ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+                                                      ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                                                      ctypes.POINTER(ctypes.c_void_p)]),
+                ("XFree", ctypes.c_int, [ctypes.c_void_p])):
+            getattr(x11, name).restype, getattr(x11, name).argtypes = restype, argtypes
+        number = x11.XDefaultScreen(display)
+        root = x11.XRootWindow(display, number)
+        monitor = (0, 0, x11.XDisplayWidth(display, number), x11.XDisplayHeight(display, number))
+        with suppress(OSError):
+            class XRRMonitorInfo(ctypes.Structure):
+                _fields_ = [("name", ctypes.c_ulong), ("primary", ctypes.c_int), ("automatic", ctypes.c_int),
+                            ("noutput", ctypes.c_int), ("x", ctypes.c_int), ("y", ctypes.c_int), ("width", ctypes.c_int),
+                            ("height", ctypes.c_int), ("mwidth", ctypes.c_int), ("mheight", ctypes.c_int),
+                            ("outputs", ctypes.c_void_p)]
+
+            xrandr = ctypes.CDLL(ctypes.util.find_library("Xrandr") or "libXrandr.so.2")
+            xrandr.XRRGetMonitors.restype = ctypes.POINTER(XRRMonitorInfo)
+            xrandr.XRRGetMonitors.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+            xrandr.XRRFreeMonitors.argtypes = [ctypes.POINTER(XRRMonitorInfo)]
+            count = ctypes.c_int(0)
+            monitors = xrandr.XRRGetMonitors(display, root, 1, ctypes.byref(count))
+            if monitors and count.value:
+                found = [monitors[i] for i in range(count.value)]
+                primary = next((m for m in found if m.primary), found[0])
+                monitor = (primary.x, primary.y, primary.width, primary.height)
+                xrandr.XRRFreeMonitors(monitors)
+        work = monitor
+        atom = x11.XInternAtom(display, b"_NET_WORKAREA", 1)
+        if atom:
+            kind, size, items, after = ctypes.c_ulong(), ctypes.c_int(), ctypes.c_ulong(), ctypes.c_ulong()
+            data = ctypes.c_void_p()
+            if x11.XGetWindowProperty(display, root, atom, 0, 4, 0, 6, ctypes.byref(kind), ctypes.byref(size),
+                                      ctypes.byref(items), ctypes.byref(after), ctypes.byref(data)) == 0 and data.value:
+                if size.value == 32 and items.value >= 4:  # format 32 comes as C longs
+                    x, y, w, h = ctypes.cast(data, ctypes.POINTER(ctypes.c_long))[0:4]
+                    left, top = max(x, monitor[0]), max(y, monitor[1])
+                    right, bottom = min(x + w, monitor[0] + monitor[2]), min(y + h, monitor[1] + monitor[3])
+                    if right > left and bottom > top:
+                        work = (left, top, right - left, bottom - top)
+                x11.XFree(data)
+        resources = (x11.XResourceManagerString(display) or b"").decode("latin-1")
+        dpi = next((float(line.split(":", 1)[1]) for line in resources.splitlines()
+                    if line.split(":", 1)[0].strip() == "Xft.dpi"), 96.0)
+        ratio = round(dpi / 96, 2) if dpi > 0 else 1.0
+    finally:
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        x11.XCloseDisplay(display)
+    css = lambda value: round(value / ratio)  # noqa: E731
+    return {
+        "width": css(monitor[2]), "height": css(monitor[3]), "devicePixelRatio": ratio,
+        "availLeft": css(work[0] - monitor[0]), "availTop": css(work[1] - monitor[1]),
+        "availWidth": css(work[2]), "availHeight": css(work[3]),
+    }
+
+
+def _mac_screen() -> Optional[Dict[str, Any]]:
+    """The main display (CoreGraphics, in points as Chrome's CSS pixels, and its backing scale)
+    and the visible frame of the first screen (AppKit: without the menu bar and the Dock)."""
+    import ctypes
+    import ctypes.util
+    import platform
+
+    class CGPoint(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+    class CGSize(ctypes.Structure):
+        _fields_ = [("width", ctypes.c_double), ("height", ctypes.c_double)]
+
+    class CGRect(ctypes.Structure):
+        _fields_ = [("origin", CGPoint), ("size", CGSize)]
+
+    graphics = ctypes.CDLL(ctypes.util.find_library("CoreGraphics")
+                           or "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    graphics.CGMainDisplayID.restype = ctypes.c_uint32
+    graphics.CGDisplayBounds.restype, graphics.CGDisplayBounds.argtypes = CGRect, [ctypes.c_uint32]
+    graphics.CGDisplayCopyDisplayMode.restype = ctypes.c_void_p
+    graphics.CGDisplayCopyDisplayMode.argtypes = [ctypes.c_uint32]
+    for name in ("CGDisplayModeGetPixelWidth", "CGDisplayModeGetWidth"):
+        getattr(graphics, name).restype, getattr(graphics, name).argtypes = ctypes.c_size_t, [ctypes.c_void_p]
+    graphics.CGDisplayModeRelease.argtypes = [ctypes.c_void_p]
+    display = graphics.CGMainDisplayID()
+    bounds = graphics.CGDisplayBounds(display)
+    ratio = 1.0
+    mode = graphics.CGDisplayCopyDisplayMode(display)
+    if mode:
+        points = graphics.CGDisplayModeGetWidth(mode)
+        if points:
+            ratio = round(graphics.CGDisplayModeGetPixelWidth(mode) / points, 2)
+        graphics.CGDisplayModeRelease(mode)
+    frame = visible = bounds
+    with suppress(OSError, ValueError):
+        objc = ctypes.CDLL(ctypes.util.find_library("objc") or "/usr/lib/libobjc.dylib")
+        ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+        objc.objc_getClass.restype, objc.objc_getClass.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+        objc.sel_registerName.restype, objc.sel_registerName.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+        send = ctypes.cast(objc.objc_msgSend, ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p))
+        index = ctypes.cast(objc.objc_msgSend, ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                                                 ctypes.c_ulong))
+        # A struct of four doubles comes back through memory: objc_msgSend_stret on x86-64.
+        stret = objc.objc_msgSend if platform.machine() == "arm64" else objc.objc_msgSend_stret
+        rect = ctypes.cast(stret, ctypes.CFUNCTYPE(CGRect, ctypes.c_void_p, ctypes.c_void_p))
+        screens = send(objc.objc_getClass(b"NSScreen"), objc.sel_registerName(b"screens"))
+        first = index(screens, objc.sel_registerName(b"objectAtIndex:"), 0) if screens else None
+        if first:
+            frame = rect(first, objc.sel_registerName(b"frame"))
+            visible = rect(first, objc.sel_registerName(b"visibleFrame"))
+    # AppKit's origin is at the bottom left: the menu bar is a top inset.
+    top_inset = (frame.origin.y + frame.size.height) - (visible.origin.y + visible.size.height)
+    return {
+        "width": round(bounds.size.width), "height": round(bounds.size.height), "devicePixelRatio": ratio,
+        "availLeft": round(visible.origin.x - frame.origin.x), "availTop": round(top_inset),
+        "availWidth": round(visible.size.width), "availHeight": round(visible.size.height),
+    }
+
+
 def _real_screen() -> Optional[Dict[str, Any]]:
-    if sys.platform == "win32":
-        try:
-            return _windows_screen()
-        except (OSError, AttributeError):
-            return None
-    return None
+    probe = {"win32": _windows_screen, "darwin": _mac_screen}.get(sys.platform, _x11_screen)
+    try:
+        screen = probe()
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+    if not screen or screen["width"] <= 0 or screen["height"] <= 0 or screen["availWidth"] <= 0:
+        return None
+    return screen
 
 
 def _cache_file(channel: Optional[str], executable_path: Optional[str]) -> Path:

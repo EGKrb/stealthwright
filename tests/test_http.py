@@ -622,6 +622,126 @@ def test_disk_cache(context, echo, tmp_path, kind):
     assert len(cache) == 0 and chrome_cache.open_cache(str(tmp_path)).format == kind
 
 
+def test_cache_range(context, echo):
+    """A Range request is served from a fresh complete entry (a 206 cut from it, as Chrome's
+    PartialData), asks for the bytes as they are (Accept-Encoding: identity), and goes to the
+    network when the entry cannot serve it."""
+    url = f"{echo}/cached?k=range&cc=max-age%3D600&pad=500"
+    with swhttp.Session(context) as session:
+        full = session.get(url, mode="fetch")
+        part = session.get(url, mode="fetch", headers={"Range": "bytes=10-19"})
+        assert part.from_cache and part.status_code == 206 and part.content == full.content[10:20]
+        assert part.headers["content-range"] == f"bytes 10-19/{len(full.content)}"
+        assert part.headers["content-length"] == "10"
+        tail = session.get(url, mode="fetch", headers={"Range": "bytes=-5"})
+        assert tail.content == full.content[-5:] and tail.from_cache
+        assert session.get(url, mode="fetch", headers={"Range": "bytes=5-"}).content == full.content[5:]
+        assert hits(url) == 1
+        beyond = session.get(url, mode="fetch", headers={"Range": f"bytes={len(full.content) + 10}-"})
+        assert not beyond.from_cache and hits(url) == 2  # not satisfiable from the entry: the server's answer
+        echoed = session.get(f"{echo}/echo", mode="fetch", headers={"Range": "bytes=0-1", "X-A": "b"}).json()
+        assert dict((k.lower(), v) for k, v in echoed["headers"])["accept-encoding"] == "identity"
+        assert names(echoed)[-1] == "range"  # after the cookies, as Chrome sends it
+        gz = f"{echo}/cached?k=range-gz&cc=max-age%3D600&gzip=1&pad=500"
+        session.get(gz, mode="fetch")
+        assert not session.get(gz, mode="fetch", headers={"Range": "bytes=0-9"}).from_cache  # encoded: not cut
+
+
+@pytest.mark.parametrize("kind", ["blockfile", "simple"])
+def test_disk_cache_use_on_read(tmp_path, kind):
+    """Reading an entry counts as a use, as Chrome's: block files move it to the head of its
+    eviction list (used once, then often from the tenth use), simple files get their times."""
+    from stealthwright import chrome_cache as cc
+
+    disk = cc.open_cache(str(tmp_path), kind)
+    keys = [f"1/0/_dk_http://a.test http://a.test http://a.test/{n}" for n in range(2)]
+    for key in keys:
+        disk.put(cc.StoredResponse(key, 200, "OK", [("Cache-Control", "max-age=60")], b"x", 1.0, 2.0,
+                                   alpn="http/1.1"))
+    if kind == "simple":
+        path = disk._path(keys[0].encode())
+        os.makedirs(tmp_path / "index-dir", exist_ok=True)
+        (tmp_path / "index-dir" / "the-real-index").write_bytes(b"stale")
+        os.utime(path, (1_000_000_000, 1_000_000_000))
+        assert disk.get(keys[0]) is not None
+        assert os.path.getmtime(path) > time.time() - 60 and not (tmp_path / "index-dir" / "the-real-index").exists()
+        os.utime(path, (1_000_000_000, 1_000_000_000))
+        assert disk.get(keys[0], touch=False) is not None and os.path.getmtime(path) == 1_000_000_000
+        return
+
+    def state(key):
+        with disk._open(False) as op:
+            entry, _ = op.find(key.encode())
+            node = op.node(entry.rankings_node)
+            return entry.reuse_count, node.last_used, node.last_modified, op.lru("heads", cc._list_for(
+                entry.reuse_count, entry.state)) == node.address
+
+    count, used, modified, _ = state(keys[0])
+    assert count == 0
+    time.sleep(0.01)
+    assert disk.get(keys[0]) is not None
+    count, used_after, modified_after, at_head = state(keys[0])
+    assert count == 1 and used_after > used and modified_after == modified and at_head
+    for _ in range(9):
+        disk.get(keys[0])
+    assert state(keys[0])[0] == 10 and state(keys[0])[3]
+    disk.get(keys[1])
+    disk.get(keys[1], touch=False)
+    assert state(keys[1])[0] == 1 and state(keys[1])[3]
+    assert check_blockfile(tmp_path) == 2
+    with disk._open(False) as op:
+        assert [op.lru("sizes", n) for n in (cc.NO_USE, cc.LOW_USE, cc.HIGH_USE)] == [0, 1, 1]
+
+
+@pytest.mark.parametrize("kind", ["blockfile", "simple"])
+def test_disk_cache_eviction(tmp_path, kind):
+    """With max_disk_bytes, the least recently used entries go once the disk holds more."""
+    from stealthwright import chrome_cache as cc
+
+    cc.open_cache(str(tmp_path), kind)
+    cache = swhttp.HttpCache(tmp_path, max_disk_bytes=20000)
+    disk = cache.disk
+    keys = [f"1/0/_dk_http://a.test http://a.test http://a.test/{n}" for n in range(6)]
+
+    def put(key):
+        entry = swhttp.CacheEntry(key, key.rsplit(" ", 1)[1], 200, "OK", [("Cache-Control", "max-age=60")], 2, {},
+                                  1.0, 2.0, content=b"x" * 4000)
+        assert cache._save(entry)
+
+    for key in keys[:4]:
+        put(key)
+        time.sleep(0.02)  # file times apart (simple)
+    disk.get(keys[0])  # used again: no longer the oldest
+    time.sleep(0.02)
+    put(keys[4])  # over 20000 bytes: down to 18000, the oldest (1) out
+    assert set(disk.keys()) == {keys[0], *keys[2:5]}
+    time.sleep(0.02)
+    put(keys[5])  # then 2
+    assert set(disk.keys()) == {keys[0], *keys[3:6]} and disk.size <= 20000
+    if kind == "blockfile":
+        check_blockfile(tmp_path)
+
+
+def test_disk_cache_certificates(context, echo_tls, tmp_path):
+    """An HTTPS entry keeps the server's certificate chain and connection status as Chrome's
+    (net::SSLInfo), the connection reused or not."""
+    from stealthwright import chrome_cache
+
+    with open(os.path.join(os.path.dirname(__file__), "certs", "localhost.pem"), encoding="ascii") as file:
+        leaf = ssl.PEM_cert_to_DER_cert(file.read())
+    urls = [f"{echo_tls}/cached?k=tls-{n}&cc=max-age%3D600" for n in range(2)]
+    with swhttp.Session(context, cache=tmp_path, verify=False, http3=False) as session:
+        responses = [session.get(url) for url in urls]
+    assert all(response.tls[0][0] == leaf for response in responses)
+    disk = chrome_cache.open_cache(str(tmp_path))
+    for url in urls:
+        stored = disk.get(swhttp.HttpCache.key(url))
+        assert stored.certificates[0] == leaf and stored.cert_status == 0
+        assert stored.connection_status >> 20 == 6 and stored.connection_status & 0xFFFF in (0x1301, 0x1302, 0x1303)
+        assert chrome_cache.StoredResponse.from_streams(stored.key, stored.response_info(), b"").certificates == \
+            stored.certificates
+
+
 def test_cache_shared_with_chrome(stealth, echo, tmp_path):
     """The cache of a Chrome profile: what the browser cached is served by the session and what
     the session cached is served by the browser."""
@@ -700,6 +820,8 @@ def test_cache_shared_with_chrome_https(stealth, tmp_path):
         assert response.from_cache and response.text == text
         mine = session.get(by_session, mode="fetch", referer=page_url)
         assert not mine.from_cache and "jQuery v3.7.1" in mine.text
+        written = session.cache.disk.get(swhttp.HttpCache.key(by_session, ("https://example.com",) * 2 + (False,)))
+        assert written.certificates and written.connection_status == stored.connection_status  # as Chrome's
 
     context, page, seen = launch()
     try:
