@@ -50,6 +50,9 @@ GEOIP2_REQUIRES = [
 ]
 # GeoIP2 reads its version from its installed metadata, which a vendored copy has none of.
 GEOIP2_VERSION = "5.4.0"
+# Same for PyrateLimiter (vendored, standard library only: no extra), used by stealthwright.http's
+# rate_limit=: its commit 8caa30d, numbered as its build (uv-dynamic-versioning) numbers it.
+PYRATE_LIMITER_VERSION = "4.6.0.post6.dev0+8caa30d"
 
 
 def add_vendored(package: Path, name: str, module: str,
@@ -65,7 +68,7 @@ def add_vendored(package: Path, name: str, module: str,
         destination = target / source.relative_to(vendor)
         destination.parent.mkdir(parents=True, exist_ok=True)
         text = source.read_text(encoding="utf-8")
-        text = re.sub(rf"^(\s*from\s+){name}\.", rf"\g<1>{inside}.", text, flags=re.M)
+        text = re.sub(rf"^(\s*from\s+){name}(?=[.\s])", rf"\g<1>{inside}", text, flags=re.M)
         # import name -> the package bound to name; import name.x -> the same, x loaded.
         text = re.sub(rf"^([ \t]*)import {name}$", rf"\g<1>from {package.name} import {module} as {name}", text, flags=re.M)
         text = re.sub(rf"^([ \t]*)import {name}\.([\w.]+)$",
@@ -86,8 +89,8 @@ def add_vendored(package: Path, name: str, module: str,
 
 
 def add_fingerprint(package: Path) -> dict[str, bytes]:
-    """Copies the addons and the vendored browserforge generator, ipinfo and geoip2 libraries
-    into the package; returns their licenses."""
+    """Copies the addons and the vendored browserforge generator, ipinfo, geoip2 and
+    pyrate_limiter libraries into the package; returns their licenses."""
     for addon in sorted((ROOT / "addons").glob("*.py")):
         shutil.copyfile(addon, package / addon.name)
     licenses = add_vendored(package, "browserforge", "_browserforge")
@@ -97,6 +100,8 @@ def add_fingerprint(package: Path) -> dict[str, bytes]:
     licenses.update(add_vendored(package, "ipinfo", "ipinfo"))
     licenses.update(add_vendored(package, "geoip2", "geoip2",
                                  {"__init__.py": ('version("geoip2")', repr(GEOIP2_VERSION))}))
+    licenses.update(add_vendored(package, "pyrate_limiter", "pyrate_limiter", {"_version.py": (
+        "importlib.metadata.version(__package__ or __name__)", repr(PYRATE_LIMITER_VERSION))}))
     return licenses
 
 

@@ -188,6 +188,7 @@ with Session(context) as http:                         # proxy=... : le même qu
 | Cache sur disque | `cache="dossier"` ou `HttpCache("dossier")` écrit le cache dans le format de Chrome (`stealthwright.chrome_cache`) : le cache à blocs de Windows (`index`, `data_0` à `data_3`, `f_xxxxxx` au-delà de 16 Ko) ou le cache « simple » de Linux et macOS (un fichier par entrée), celui que Chrome utilise sur le système, ou celui déjà présent dans le dossier. Chaque entrée a la clé de Chrome, la réponse sérialisée comme Chrome (`net::HttpResponseInfo` : dates, en-têtes, empreinte `Vary` SHA-256, adresse, ALPN) et le corps. `HttpCache.for_profile(user_data_dir)` ouvre le cache d'un profil (celui de `launch_persistent_context`) : la session sert ce que le navigateur a mis en cache (corps gzip, brotli ou zstd décodés) et le navigateur sert ce que la session a mis en cache, vérifié dans les deux sens en HTTP et en HTTPS (DevTools : `fromDiskCache`). Chrome doit être fermé pour écrire ; pendant qu'il tourne, la session garde ses nouvelles réponses en mémoire et les écrit à sa fermeture ou à `cache.flush()` si le navigateur s'est fermé entre-temps. Le corps est écrit décodé (sans `Content-Encoding`, `Content-Length` ajusté), ce que Chrome sert tel quel. Une entrée HTTPS garde aussi, comme celles de Chrome, la chaîne de certificats du serveur et l'état de la connexion (version TLS ou QUIC, suite de chiffrement), relevés à chaque nouvelle connexion (`CURLOPT_CERTINFO`) et gardés par origine pour les connexions réutilisées. Lire une entrée compte comme un usage, comme dans Chrome : le cache à blocs augmente son compteur et la remonte en tête de sa liste d'éviction (entrées utilisées une fois, puis souvent dès la dixième), le cache simple met à jour les dates de son fichier. `HttpCache(dossier, max_disk_bytes=…)` évince au-delà de cette taille avec les règles de Chrome : pour le cache à blocs, celles de son éviction « V2 » (à partir de la taille maximale, jusqu'à 1 Mo en dessous ; d'abord la liste dont la plus ancienne entrée a dépassé son âge cible, 7 jours doublés à chaque liste, sinon la liste la plus longue rapportée à sa part ; 20 entrées par passe ; une entrée évincée perd ses données mais reste en tombe dans la liste des supprimées, qui est réduite comme le fait Chrome, et revit si elle est réécrite) ; pour le cache simple, celles de son index (à partir de 95 % de la taille, jusqu'à 90 %, les fichiers au plus haut score âge × taille d'abord). Par défaut rien n'est évincé, ce qui laisse le cache d'un profil au Chrome qui le possède. Une requête `Range` part avec `Accept-Encoding: identity`, `Range` puis `If-Range` en dernier comme Chrome. Une entrée complète et fraîche la sert (un 206 découpé dedans). Les réponses 206 sont stockées comme Chrome les stocke, en entrées « sparse » : dans le cache à blocs, une entrée parente (en-têtes du 206, carte de ses enfants) et des entrées enfants de 1 Mo (`Range_<clé>:…`, carte des blocs de 1 Ko), dans le cache simple un fichier `_s` de plages ; en mémoire, les morceaux reçus. Une requête suivante prend dans le cache ce qu'il a et ne demande au réseau que les trous, dans l'ordre et avec les en-têtes de Chrome (premier segment validé par `If-None-Match` / `If-Modified-Since`, trous suivants par `If-Range`, tout redemandé si la ressource a changé) ; vérifié en comparant les requêtes de la session et celles de Chrome sur les mêmes scénarios, et Chrome sert sans requête les entrées sparse que la session a écrites. |
 | Cookies | Ceux du contexte, dans les deux sens. Un cookie du navigateur part avec les requêtes, un `Set-Cookie` reçu (ou une suppression) arrive dans le navigateur. Sans contexte, ils restent dans `session.cookies`. |
 | Redirections | Suivies une à une comme Chrome : 303 (et 301/302 après un POST) en GET, 307/308 gardent méthode et corps, cookies relus à chaque étape, au plus 20. `response.history` les garde. |
+| Débit | `rate_limit=` limite le nombre de requêtes par hôte avec PyrateLimiter (`stealthwright.pyrate_limiter`, voir ci-dessous) ; une requête de trop attend son tour. Seules comptent les requêtes qui partent sur le réseau : une réponse servie par le cache ne compte pas, une redirection, une revalidation ou une requête `page=` comptent. Une revalidation d'arrière-plan (`stale-while-revalidate`) n'attend pas : sans tour libre, elle est laissée pour la requête suivante. |
 
 `mode` vaut `"navigate"` par défaut pour GET, `"fetch"` pour les autres méthodes. `referer` est la page
 d'où part la requête (`None` : une URL tapée). Les en-têtes passés dans `headers=` remplacent ceux de
@@ -196,6 +197,26 @@ même nom, et les autres se placent où Chrome met ceux d'une page. Les autres o
 (et `session.quic` pour les connexions HTTP/3). `session.wait()` attend la fin du travail
 d'arrière-plan (revalidations, poignées de main QUIC). Pour l'API asynchrone :
 `async with await AsyncSession.create(context) as http`.
+
+**Limiter le débit.** `rate_limit=` prend un `Rate` de PyrateLimiter, ou une liste de `Rate`, et
+chaque hôte a alors son propre compte. Il prend aussi un `Limiter` déjà construit, interrogé avec
+l'hôte comme nom : un compte commun, des buckets SQLite, Redis ou Postgres partagés entre processus,
+etc. Un `Limiter` passé ainsi reste à son propriétaire, qui le ferme ; celui que la session construit
+est fermé avec elle.
+
+```py
+from stealthwright.pyrate_limiter import Duration, Rate
+
+with Session(context, rate_limit=[Rate(5, Duration.SECOND), Rate(200, Duration.MINUTE)]) as http:
+    for item in items:
+        http.get(f"https://site.example/api/items/{item}", mode="fetch")   # au plus 5/s et 200/min
+```
+
+`stealthwright.pyrate_limiter` est la bibliothèque PyrateLimiter entière, utilisable aussi
+directement (`Limiter`, buckets, décorateur `as_decorator`, `limiter_factory`...). Son cœur n'utilise
+que la bibliothèque standard : elle est toujours là, sans extra. Ses buckets Redis, Postgres et le
+verrou de fichier SQLite demandent `redis`, `psycopg[pool]` et `filelock`, à installer soi-même, comme
+les modules de `extras` (requests, aiohttp, httpx).
 
 Le cache et les connexions de la `Session` sont les siens : ceux de Chrome vivent dans son processus
 réseau, qu'aucun autre programme ne peut emprunter. Pour qu'une requête parte vraiment du
@@ -483,6 +504,13 @@ qu'en HTTPS, comme en vrai, le client ouvre un tunnel `CONNECT` vers `geolite.in
 avec ses identifiants. Avec `STEALTHWRIGHT_TEST_NETWORK=1`, `MAXMIND_ACCOUNT_ID` et
 `MAXMIND_LICENSE_KEY`, une vraie recherche.
 
+`tests/test_pyrate_limiter.py` vérifie que `stealthwright.pyrate_limiter` est bien la bibliothèque
+PyrateLimiter (version, licence, modules et `extras` qui s'importent entre eux dans `stealthwright`),
+et le limiteur de `rate_limit=` : un bucket par hôte, l'attente d'un tour, les arguments refusés.
+`tests/test_http.py` y ajoute `rate_limit=` sur une vraie `Session` : deux hôtes ont chacun leur
+compte, la requête de trop attend, les réponses du cache ne comptent pas, un `Limiter` fourni est
+interrogé par hôte (redirection comprise) et laissé ouvert ; ainsi qu'`AsyncSession`.
+
 `tests/test_http.py` vérifie, sur un serveur local, les en-têtes d'une `Session` : les mêmes que
 ceux du navigateur, dans l'ordre de Chrome (navigation, `fetch` POST, en-têtes ajoutés), en HTTP/1.1
 sans proposition `h2c`. Il vérifie aussi le `Content-Type` des corps, les cookies partagés avec le
@@ -543,4 +571,6 @@ De même pour la bibliothèque Python d'IPinfo (Apache-2.0, IPinfo), copiée san
 dépendances (requests, cachetools, aiohttp) viennent de l'extra `ipinfo`. Et pour la bibliothèque
 Python GeoIP2 de MaxMind (Apache-2.0, MaxMind), copiée sans modification dans `vendor/geoip2`
 (version 5.4.0, voir `VENDORED.md`) et livrée en `stealthwright.geoip2` ; ses dépendances (requests,
-aiohttp, maxminddb) viennent de l'extra `geoip2`.
+aiohttp, maxminddb) viennent de l'extra `geoip2`. Et pour PyrateLimiter (MIT, vutran1710), copié sans
+modification dans `vendor/pyrate_limiter` (commit `8caa30d`, après la version 4.6.0, voir
+`VENDORED.md`) et livré en `stealthwright.pyrate_limiter`, sans dépendance.

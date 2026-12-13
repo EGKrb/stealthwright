@@ -288,6 +288,56 @@ def test_async_session(echo):
     assert cookies == {"a": "1", "b": "2"}
 
 
+def test_rate_limit(context, echo):
+    """rate_limit=: so many requests by host, the others wait; the cache answers do not count."""
+    from stealthwright.pyrate_limiter import Duration, Limiter, Rate
+
+    other = echo.replace("127.0.0.1", "localhost")
+    with swhttp.Session(context, rate_limit=Rate(2, Duration.SECOND)) as session:
+        started = time.monotonic()
+        for url in (f"{echo}/echo", f"{echo}/echo", f"{other}/echo", f"{other}/echo"):
+            session.get(url, cache="no-store")
+        assert time.monotonic() - started < 0.8  # two hosts, two each
+        fresh = f"{echo}/cached?k=limited&cc=max-age%3D60"
+        session.get(fresh)  # the third of 127.0.0.1 in the second: waits
+        assert time.monotonic() - started > 0.8
+        started = time.monotonic()
+        assert all(session.get(fresh).from_cache for _ in range(5))
+        assert time.monotonic() - started < 0.5
+        limiter = session.rate_limiter
+    assert limiter.bucket_factory.buckets.keys() == {"127.0.0.1", "localhost"}
+
+    asked = []
+
+    class Recording(Limiter):
+        def try_acquire(self, name="pyrate", weight=1, blocking=True, timeout=-1):
+            asked.append(name)
+            return super().try_acquire(name, weight, blocking, timeout)
+
+    with Recording(Rate(100, Duration.SECOND)) as own:
+        with swhttp.Session(context, rate_limit=own) as session:
+            session.get(f"{echo}/redirect?to=/echo")
+            assert session.rate_limiter is own
+        assert asked == ["127.0.0.1", "127.0.0.1"]  # the redirect, then its target
+        assert own.try_acquire("still-open", blocking=False)  # the session leaves it open
+
+
+def test_async_rate_limit(context, echo):
+    from stealthwright.pyrate_limiter import Duration, Rate
+
+    identity = swhttp.Session(context).identity
+
+    async def run():
+        async with swhttp.AsyncSession(identity=identity, rate_limit=Rate(2, Duration.SECOND)) as session:
+            started = time.monotonic()
+            for _ in range(3):
+                await session.get(f"{echo}/echo", cache="no-store")
+            return time.monotonic() - started
+
+    with concurrent.futures.ThreadPoolExecutor(1) as executor:
+        assert executor.submit(asyncio.run, run()).result() > 0.8
+
+
 @pytest.mark.skipif(os.environ.get("STEALTHWRIGHT_TEST_NETWORK") != "1", reason="asks tls.peet.ws")
 def test_tls_and_headers_match_the_browser(context):
     """Same JA4, HTTP/2 fingerprint and headers (names, values, order) as the browser."""

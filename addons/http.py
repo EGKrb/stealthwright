@@ -1245,9 +1245,49 @@ class _Job:
         self.event.set()
 
 
+def _per_host(rates: List[Any]) -> Any:
+    """A pyrate_limiter bucket factory: one in-memory bucket of these rates for each name (host)."""
+    from .pyrate_limiter import BucketFactory, InMemoryBucket, MonotonicClock, RateItem
+
+    class PerHost(BucketFactory):
+        def __init__(self):
+            self.clock = MonotonicClock()
+            self.buckets: Dict[str, Any] = {}
+
+        def wrap_item(self, name: str, weight: int = 1) -> Any:
+            return RateItem(name, self.clock.now(), weight=weight)
+
+        def get(self, item: Any) -> Any:
+            bucket = self.buckets.get(item.name)  # under the Limiter's lock
+            if bucket is None:
+                bucket = self.buckets[item.name] = self.create(InMemoryBucket, list(rates), clock=self.clock)
+            return bucket
+
+    return PerHost()
+
+
+def _rate_limiter(rate_limit: Any) -> Tuple[Any, bool]:
+    """The pyrate_limiter Limiter of a rate_limit argument, and whether the session owns it."""
+    if rate_limit is None:
+        return None, False
+    from .pyrate_limiter import Limiter, Rate
+
+    if isinstance(rate_limit, Limiter):
+        return rate_limit, False
+    rates = [rate_limit] if isinstance(rate_limit, Rate) else list(rate_limit)
+    if not rates or not all(isinstance(rate, Rate) for rate in rates):
+        raise TypeError("rate_limit: a pyrate_limiter Rate, a list of Rates or a Limiter")
+    return Limiter(_per_host(rates)), True
+
+
+def _rate_key(url: str) -> str:
+    return urlsplit(url).hostname or ""
+
+
 class _Base:
     def __init__(self, identity: Optional[Identity], fingerprint: Any, impersonate: Optional[str], proxy: Any,
-                 cache: Union[bool, str, "os.PathLike[str]", HttpCache, None], http3: bool, alt_svc: Optional[AltSvc]):
+                 cache: Union[bool, str, "os.PathLike[str]", HttpCache, None], http3: bool, alt_svc: Optional[AltSvc],
+                 rate_limit: Any = None):
         if identity is None and fingerprint is not None:
             identity = Identity.from_fingerprint(fingerprint)
         self.identity = identity
@@ -1259,11 +1299,17 @@ class _Base:
         self.cache = cache if isinstance(cache, HttpCache) else None
         self.alt_svc = alt_svc if alt_svc is not None else AltSvc()
         self.http3 = bool(http3) and proxy is None  # Chrome leaves QUIC off behind a proxy
+        self.rate_limiter, self._owns_rate_limiter = _rate_limiter(rate_limit)
         self._closing = False
         self._slists: Dict[Any, Any] = {}
         # The certificate chain and TLS parameters of each HTTPS origin, for the cache entries
         # (curl gives them only on a new connection).
         self._tls: Dict[str, Tuple[List[bytes], Optional[Tuple[str, str]]]] = {}
+
+    def _turn_now(self, url: str) -> bool:
+        """A turn for a background revalidation, without waiting: without one it is dropped (the
+        response was served stale; the next request for it tries again)."""
+        return self.rate_limiter is None or self.rate_limiter.try_acquire(_rate_key(url), blocking=False) is True
 
     @property
     def impersonate(self) -> str:
@@ -1615,6 +1661,11 @@ SESSION_DOC = """
     to the next), an HttpCache shared by sessions, or False.
     http3: HTTP/3 for the origins that announce it (off behind a proxy, as in Chrome).
     alt_svc: an AltSvc shared by sessions.
+    rate_limit: at most so many requests sent, by host (stealthwright.pyrate_limiter): a Rate, as
+    Rate(5, Duration.SECOND), or a list of Rates, each host with its own count; or a Limiter of your
+    own, asked with the host as name. A request waits for its turn. What the cache answers without
+    the network is not counted; redirects, revalidations and page= requests are. A background
+    revalidation (stale-while-revalidate) does not wait: without a turn it is left for later.
     Other keyword arguments go to curl_cffi's Session (timeout, verify...).
 """
 
@@ -1626,12 +1677,13 @@ class Session(_Base):
 
     def __init__(self, context: Any = None, *, fingerprint: Any = None, identity: Optional[Identity] = None,
                  proxy: Union[str, Mapping[str, str], None] = None, impersonate: Optional[str] = None,
-                 cache: CacheArgument = True, http3: bool = True, alt_svc: Optional[AltSvc] = None, **options: Any):
+                 cache: CacheArgument = True, http3: bool = True, alt_svc: Optional[AltSvc] = None,
+                 rate_limit: Any = None, **options: Any):
         if identity is None and fingerprint is None:
             if context is None:
                 raise ValueError("Session needs a browser context, a fingerprint or an identity")
             identity = self._probe_context(context)
-        super().__init__(identity, fingerprint, impersonate, proxy, cache, http3, alt_svc)
+        super().__init__(identity, fingerprint, impersonate, proxy, cache, http3, alt_svc, rate_limit)
         self.context = context
         self.cookies = CookieJar()
         tcp, self._quic_arguments = self._curl_arguments(proxy, options)
@@ -1800,10 +1852,10 @@ class Session(_Base):
 
     def _revalidate(self, url: str, headers: Dict[str, Optional[str]], entry: CacheEntry, options: Dict[str, Any],
                     partition: Optional[Tuple[str, str, bool]] = None) -> None:
-        if self._closing:
+        if self._closing or not self._turn_now(url):
             return
         request_time = time.time()
-        response, h3 = self._send("GET", url, dict(headers), options, abortable=True)
+        response, h3 = self._send("GET", url, dict(headers), options, abortable=True, throttle=False)
         self._pending.append((url, response))
         self._finish("GET", url, headers, response, entry, request_time, h3, "default", options, partition)
 
@@ -1824,8 +1876,14 @@ class Session(_Base):
                 if abortable:
                     session.curl_options = saved
 
+    def _throttle(self, url: str) -> None:
+        if self.rate_limiter is not None and not self.rate_limiter.try_acquire(_rate_key(url)):
+            raise RuntimeError(f"rate_limit: no turn for {url}")
+
     def _send(self, method: str, url: str, headers: Dict[str, Optional[str]], options: Dict[str, Any],
-              abortable: bool = False, **body: Any):
+              abortable: bool = False, throttle: bool = True, **body: Any):
+        if throttle:
+            self._throttle(url)
         route = self._route(url, options)
         if route != "tcp":
             # Without callbacks, no background connection: QUIC right away, TCP if it fails.
@@ -1862,6 +1920,7 @@ class Session(_Base):
             if mode == "navigate":
                 raise ValueError("page= sends fetch() requests: mode='navigate' is not possible")
             self._policy(cache, headers)
+            self._throttle(url)
             return BrowserResponse(page.evaluate(FETCH_SCRIPT, _fetch_arguments(
                 method, url, data, json, content, headers, referer, cache, allow_redirects)))
         mode = mode or ("navigate" if method == "GET" else "fetch")
@@ -1968,6 +2027,8 @@ class Session(_Base):
                 handshakes = True
         if not handshakes:
             self._free_slists()
+        if self._owns_rate_limiter:
+            self.rate_limiter.close()
 
     def __enter__(self):
         return self
@@ -1981,10 +2042,11 @@ class AsyncSession(_Base):
 
     def __init__(self, context: Any = None, *, fingerprint: Any = None, identity: Optional[Identity] = None,
                  proxy: Union[str, Mapping[str, str], None] = None, impersonate: Optional[str] = None,
-                 cache: CacheArgument = True, http3: bool = True, alt_svc: Optional[AltSvc] = None, **options: Any):
+                 cache: CacheArgument = True, http3: bool = True, alt_svc: Optional[AltSvc] = None,
+                 rate_limit: Any = None, **options: Any):
         if identity is None and fingerprint is None:
             raise ValueError("Use await AsyncSession.create(context) to read the headers of a context")
-        super().__init__(identity, fingerprint, impersonate, proxy, cache, http3, alt_svc)
+        super().__init__(identity, fingerprint, impersonate, proxy, cache, http3, alt_svc, rate_limit)
         self.context = context
         self.cookies = CookieJar()
         tcp, self._quic_arguments = self._curl_arguments(proxy, options)
@@ -2140,14 +2202,23 @@ class AsyncSession(_Base):
 
     async def _revalidate(self, url: str, headers: Dict[str, Optional[str]], entry: CacheEntry,
                           options: Dict[str, Any], partition: Optional[Tuple[str, str, bool]] = None) -> None:
+        if self.rate_limiter is not None and not await self.rate_limiter.try_acquire_async(_rate_key(url), blocking=False):
+            return  # as _turn_now()
         request_time = time.time()
-        response, h3 = await self._send("GET", url, dict(headers), options)
+        response, h3 = await self._send("GET", url, dict(headers), options, throttle=False)
         await self._store(url, response)
         self._finish("GET", url, headers, response, entry, request_time, h3, "default", options, partition)
 
     # -- requests --
 
-    async def _send(self, method: str, url: str, headers: Dict[str, Optional[str]], options: Dict[str, Any], **body: Any):
+    async def _throttle(self, url: str) -> None:
+        if self.rate_limiter is not None and not await self.rate_limiter.try_acquire_async(_rate_key(url)):
+            raise RuntimeError(f"rate_limit: no turn for {url}")
+
+    async def _send(self, method: str, url: str, headers: Dict[str, Optional[str]], options: Dict[str, Any],
+                    throttle: bool = True, **body: Any):
+        if throttle:
+            await self._throttle(url)
         route = self._route(url, options)
         if route != "tcp":
             route = await self._race(url) if _prereq_abort() is not None else "h3"
@@ -2174,6 +2245,7 @@ class AsyncSession(_Base):
             if mode == "navigate":
                 raise ValueError("page= sends fetch() requests: mode='navigate' is not possible")
             self._policy(cache, headers)
+            await self._throttle(url)
             return BrowserResponse(await page.evaluate(FETCH_SCRIPT, _fetch_arguments(
                 method, url, data, json, content, headers, referer, cache, allow_redirects)))
         mode = mode or ("navigate" if method == "GET" else "fetch")
@@ -2268,6 +2340,8 @@ class AsyncSession(_Base):
             await self.quic.close()
         await self.curl.close()
         self._free_slists()
+        if self._owns_rate_limiter:
+            self.rate_limiter.close()
 
     async def __aenter__(self):
         return self
