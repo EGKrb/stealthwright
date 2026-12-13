@@ -29,6 +29,7 @@ python -m builder --wheel playwright-1.66.0-py3-none-win_amd64.whl
 pip install dist/stealthwright-1.66.0-py3-none-win_amd64.whl
 pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[fingerprint]"  # avec stealthwright.fingerprint
 pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[http]"         # avec stealthwright.http (curl_cffi, brotli, zstandard)
+pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[ipinfo]"       # avec stealthwright.ipinfo (requests, cachetools, aiohttp)
 stealthwright install chrome                          # ou: chromium
 ```
 
@@ -121,7 +122,7 @@ browser = p.chromium.launch(**fingerprint.launch_options(fp, proxy={"server": "h
 | Écran, rapport de pixels, zone de travail | headless : tirés (`Screen(...)` pour les borner). Fenêtré : l'écran réel, que Chrome ne laisse pas émuler (`Emulation.addScreen` n'existe qu'en headless, et `setDeviceMetricsOverride` donnerait un écran sans barre des tâches) | `--screen-info` (headless) |
 | Fenêtre | tirée, dans la zone de travail de l'écran | `--window-position`, `--window-size` (avec `no_viewport=True` en fenêtré, les pages la suivent) |
 | Langues | de la machine, de l'IP du proxy, ou `locale="de-DE"` (complétée comme Chrome : `de-DE, de, en-US, en`) | `--lang`, `--accept-lang` : `navigator.language(s)`, `Intl`, `Accept-Language`, workers compris |
-| Fuseau horaire | de la machine, de l'IP du proxy (`fingerprint.locate()` interroge ipapi.co puis ipinfo.io à travers le proxy), ou `timezone="Europe/Berlin"` | `Emulation.setTimezoneOverride` dans chaque contexte sans `timezone_id` : pages, iframes, workers, service workers, shared workers |
+| Fuseau horaire | de la machine, de l'IP du proxy (`fingerprint.locate()` interroge ipapi.co puis ipinfo.io à travers le proxy, ou l'API d'IPinfo avec un jeton : voir plus bas), ou `timezone="Europe/Berlin"` | `Emulation.setTimezoneOverride` dans chaque contexte sans `timezone_id` : pages, iframes, workers, service workers, shared workers |
 | Nombre de cœurs | tiré | `Emulation.setHardwareConcurrencyOverride`, avant le premier script des pages, iframes, popups et de tous les workers |
 
 Les cœurs et le fuseau passent au driver par `--stealthwright-hardware-concurrency=N` et
@@ -135,6 +136,16 @@ tirée, et les `args` passés viennent après ceux de l'empreinte et l'emportent
 renvoie que les arguments. `fp.dumps()` et `fingerprint.loads()` gardent une empreinte, pour la
 remontrer avec le même profil. `fingerprint.machine()` donne le relevé de la sonde
 (`machine(refresh=True)` le refait).
+
+**Localisation par IPinfo.** `fingerprint.locate()` cherche où sort l'IP du proxy. Sans jeton, il
+lance un navigateur comme celui à venir et lit les pages gratuites d'ipapi.co puis d'ipinfo.io. Avec
+un jeton IPinfo (`locate(proxy, token="...")`, `generate(proxy=..., ipinfo_token="...")`, ou la
+variable d'environnement `IPINFO_TOKEN`), il interroge l'API d'IPinfo avec sa bibliothèque officielle,
+`stealthwright.ipinfo`, à travers le même proxy (identifiants compris ; un proxy SOCKS5 résout le DNS
+de son côté, comme Chrome) : sans navigateur, plus rapide, et sans les limites des pages gratuites.
+Le pays donne les langues, l'API le fuseau. `stealthwright.ipinfo` est la bibliothèque d'IPinfo
+entière (`getHandler`, `Handler`, `AsyncHandler`, `HandlerLite`...), utilisable aussi directement ;
+elle demande l'extra `ipinfo`.
 
 ## Requêtes HTTP du navigateur (curl_cffi)
 
@@ -370,7 +381,7 @@ promesse renvoyée se résout normalement.
 
 ```sh
 uv venv .venv-test
-uv pip install --python .venv-test pytest pytest-timeout playwright==1.66.0 apify_fingerprint_datapoints curl_cffi dist/stealthwright-*.whl
+uv pip install --python .venv-test pytest pytest-timeout playwright==1.66.0 apify_fingerprint_datapoints curl_cffi "requests[socks]" cachetools aiohttp dist/stealthwright-*.whl
 .venv-test/Scripts/python -m pytest          # STEALTHWRIGHT_TEST_HEADED=1 pour voir le navigateur
 ```
 
@@ -446,6 +457,12 @@ workers et shared workers dès leur premier script, `timezone_id` du contexte pr
 persistant, et l'absence des switches internes sur la ligne de commande.
 `STEALTHWRIGHT_TEST_NETWORK=1` ajoute une vraie recherche de l'IP.
 
+`tests/test_ipinfo.py` vérifie que `stealthwright.ipinfo` est bien la bibliothèque d'IPinfo (version,
+licence, handlers), puis `locate()` avec un jeton sur un serveur local qui joue à la fois le proxy et
+l'API : la requête passe par le proxy avec ses identifiants, porte le jeton (paramètre ou
+`IPINFO_TOKEN`), et aucun navigateur n'est lancé ; ainsi que la conversion d'un proxy de `launch()`
+pour requests. Avec `STEALTHWRIGHT_TEST_NETWORK=1` et `IPINFO_TOKEN`, une vraie recherche.
+
 `tests/test_http.py` vérifie, sur un serveur local, les en-têtes d'une `Session` : les mêmes que
 ceux du navigateur, dans l'ordre de Chrome (navigation, `fetch` POST, en-têtes ajoutés), en HTTP/1.1
 sans proposition `h2c`. Il vérifie aussi le `Content-Type` des corps, les cookies partagés avec le
@@ -501,3 +518,6 @@ modifié par les patchs décrits ci-dessus ; ses fichiers de licence sont recopi
 `stealthwright.http` dépend de curl_cffi (MIT, lexiforest), installé par l'extra `http` et non
 recopié. La roue contient aussi le générateur d'empreintes de browserforge (Apache-2.0, daijro), copié sans
 modification dans `vendor/browserforge` (voir `VENDORED.md`) ; sa licence est recopiée dans la roue.
+De même pour la bibliothèque Python d'IPinfo (Apache-2.0, IPinfo), copiée sans modification dans
+`vendor/ipinfo` (version 5.6.0, voir `VENDORED.md`) et livrée en `stealthwright.ipinfo` ; ses
+dépendances (requests, cachetools, aiohttp) viennent de l'extra `ipinfo`.

@@ -111,12 +111,15 @@ def test_generate_with_proxy_takes_its_location(monkeypatch):
 
     def locate(proxy, **kwargs):
         seen["proxy"] = proxy
+        seen["token"] = kwargs.get("token")
         return fingerprint.Location(ip="203.0.113.7", country="JP", timezone="Asia/Tokyo", languages=["ja-JP", "ja", "en-US", "en"])
 
     monkeypatch.setattr(fingerprint, "locate", locate)
     fp = fingerprint.generate(proxy="http://proxy.test:8080", channel=CHANNEL)
-    assert seen["proxy"] == "http://proxy.test:8080"
+    assert seen["proxy"] == "http://proxy.test:8080" and seen["token"] is None
     assert fp.timezone == "Asia/Tokyo" and fp.navigator.languages == ["ja-JP", "ja", "en-US", "en"]
+    fingerprint.generate(proxy="http://proxy.test:8080", ipinfo_token="tok", channel=CHANNEL)
+    assert seen["token"] == "tok"
     fp = fingerprint.generate(proxy="http://proxy.test:8080", locale="it-IT", timezone="Europe/Rome", channel=CHANNEL)
     assert fp.timezone == "Europe/Rome" and fp.navigator.language == "it-IT"
 

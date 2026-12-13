@@ -507,15 +507,53 @@ def machine(channel: Optional[str] = None, executable_path: Optional[str] = None
 
 # --- IP location -------------------------------------------------------------------------------
 
+def _requests_proxy(proxy: Dict[str, str]) -> str:
+    """A launch() proxy as a proxy URL for requests: credentials in it, and SOCKS5 with the DNS
+    resolved by the proxy, as Chrome does."""
+    from urllib.parse import quote, urlsplit
+
+    server = proxy["server"] if "://" in proxy["server"] else "http://" + proxy["server"]
+    parts = urlsplit(server)
+    scheme = "socks5h" if parts.scheme == "socks5" else parts.scheme
+    credentials = ""
+    if proxy.get("username"):
+        credentials = quote(proxy["username"], safe="") + (":" + quote(proxy["password"], safe="") if proxy.get("password") else "") + "@"
+    return f"{scheme}://{credentials}{parts.netloc.rsplit('@', 1)[-1]}"
+
+
+def _locate_ipinfo(proxy: Optional[Dict[str, str]], token: str, timeout: float) -> Location:
+    """locate() with IPinfo's API (stealthwright.ipinfo), through the proxy."""
+    try:
+        from .ipinfo import Handler
+    except ImportError as error:
+        raise ImportError("locate(token=...) needs IPinfo's library: pip install stealthwright[ipinfo]") from error
+    options: Dict[str, Any] = {"timeout": timeout}
+    if proxy:
+        url = _requests_proxy(proxy)
+        options["proxies"] = {"http": url, "https": url}
+    data = Handler(token, request_options=options).getDetails().all
+    if not data.get("timezone"):
+        raise RuntimeError(f"IP lookup failed: ipinfo.io: {data}")
+    country = data.get("country")
+    primary = COUNTRY_LANGUAGES.get(country or "")
+    return Location(ip=data.get("ip"), country=country, timezone=data["timezone"],
+                    languages=chrome_languages(primary) if primary else [])
+
+
 def locate(proxy: Union[str, Dict[str, str], None] = None, *, channel: Optional[str] = None,
-           executable_path: Optional[str] = None, timeout: float = 20) -> Location:
+           executable_path: Optional[str] = None, timeout: float = 20, token: Optional[str] = None) -> Location:
     """Where the browser's IP address is, through proxy (a launch() proxy, or "http://host:port").
 
-    Asks ipapi.co, then ipinfo.io, from a browser launched like the one to come: the lookup sees
-    the IP the sites will see.
+    With an IPinfo token (token, or the IPINFO_TOKEN environment variable), asks IPinfo's API with
+    its library (the ipinfo extra), over the same proxy: no browser is launched. Without one, asks
+    ipapi.co, then ipinfo.io, from a browser launched like the one to come. Either way the lookup
+    sees the IP the sites will see.
     """
     if isinstance(proxy, str):
         proxy = {"server": proxy}
+    token = token or os.environ.get("IPINFO_TOKEN")
+    if token:
+        return _locate_ipinfo(proxy, token, timeout)
 
     def lookup() -> Location:
         from .sync_api import sync_playwright
@@ -595,7 +633,8 @@ def _draw(constraints: List[Tuple[str, List[str]]], user_agent: Optional[str]) -
 
 def generate(*, headless: bool = True, locale: Union[str, Sequence[str], None] = None, timezone: Optional[str] = None,
              proxy: Union[str, Dict[str, str], None] = None, screen: Optional[Screen] = None, strict: bool = False,
-             channel: Optional[str] = None, executable_path: Optional[str] = None) -> Fingerprint:
+             channel: Optional[str] = None, executable_path: Optional[str] = None,
+             ipinfo_token: Optional[str] = None) -> Fingerprint:
     """Draws a fingerprint of the browser stealthwright launches with channel / executable_path.
 
     The user agent, client hints, headers, GPU, memory and fonts are the real ones; the screen too
@@ -604,12 +643,13 @@ def generate(*, headless: bool = True, locale: Union[str, Sequence[str], None] =
 
     locale: the languages to announce, a tag ("de-DE", completed as Chrome does) or a list (taken
     as is). timezone: an IANA name ("Europe/Berlin"). By default those of the proxy's exit IP when
-    proxy is given (looked up with locate()), else the machine's.
+    proxy is given (looked up with locate(); ipinfo_token: the IPinfo token it uses, see locate()),
+    else the machine's.
     screen: Screen(min_width=..., max_width=..., min_height=..., max_height=...) bounds, headless.
     strict: raise when the screen bounds cannot be met instead of loosening them.
     """
     real = machine(channel, executable_path)
-    location = locate(proxy, channel=channel, executable_path=executable_path) if proxy else None
+    location = locate(proxy, channel=channel, executable_path=executable_path, token=ipinfo_token) if proxy else None
     if locale is not None:
         languages = chrome_languages(locale) if isinstance(locale, str) else list(locale)
     else:
