@@ -399,8 +399,22 @@ EXTERNAL, RANKINGS, BLOCK_256, BLOCK_1K, BLOCK_4K = 0, 1, 2, 3, 4
 BLOCK_SIZES = {RANKINGS: 36, BLOCK_256: 256, BLOCK_1K: 1024, BLOCK_4K: 4096}
 NO_USE, LOW_USE, HIGH_USE, DELETED = 0, 1, 2, 4
 HIGH_USE_COUNT = 10
-ENTRY_NORMAL, ENTRY_EVICTED = 0, 1
-PARENT_ENTRY = 1
+ENTRY_NORMAL, ENTRY_EVICTED, ENTRY_DOOMED = 0, 1, 2
+PARENT_ENTRY, CHILD_ENTRY = 1, 2
+# Sparse entries (SparseControl): children of 1 MiB, whose data is kept by blocks of 1 KiB (a bit
+# each in the child's map), the parent's map having a bit per child.
+SPARSE_CHILD_SIZE = 1 << 20
+SPARSE_BLOCK = 1024
+SPARSE_HEADER = struct.Struct("<qIiii40x")  # SparseHeader (64 bytes), then the map
+SPARSE_CHILD_MAP = 128  # bytes: 1024 blocks
+SPARSE_INDEX, SPARSE_DATA = 2, 1  # their streams
+# Eviction (Eviction::TrimCacheV2): down to the maximum size less 1 MiB, from the list whose
+# oldest entry is old enough (unused for a week, two for the entries used once, four for those
+# used often), else by the lists' lengths.
+CLEAN_UP_MARGIN = 1 << 20
+TARGET_HOURS = 24 * 7
+MAX_EVICTED_PER_PASS = 20
+MAX_DELETED_PER_CALL = 20
 MAP_TYPES = (4, 3, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0)  # free blocks at the end of a nibble
 ENTRY_FORMAT = "<IIIiiiQiI4i4II4iI"  # EntryStore up to the key (96 bytes)
 NODE_FORMAT = "<QQIIIiI"  # RankingsNode (36 bytes)
@@ -818,6 +832,90 @@ class _Operation:
             self.index.close()
 
 
+def _update_range(control: bytearray, child_offset: int, length: int) -> None:
+    """SparseControl::UpdateRange: the blocks a write fills, in the child's map; a last block
+    filled from its start only is kept apart (last_block, last_block_len), and a first block
+    written from its middle is not counted unless it follows that partial block."""
+    signature, magic, key_length, last_block, last_length = SPARSE_HEADER.unpack_from(control, 0)
+    bitmap = int.from_bytes(control[SPARSE_HEADER.size:SPARSE_HEADER.size + SPARSE_CHILD_MAP], "little")
+    first_bit, block_offset = child_offset >> 10, child_offset & (SPARSE_BLOCK - 1)
+    if block_offset and (last_block != first_bit or last_length < block_offset):
+        first_bit += 1  # the first block is not completely filled
+    last_bit, block_offset = (child_offset + length) >> 10, (child_offset + length) & (SPARSE_BLOCK - 1)
+    if first_bit > last_bit:
+        return
+    if block_offset and not bitmap >> last_bit & 1:
+        last_block, last_length = last_bit, block_offset
+    else:
+        last_block = -1
+    for bit in range(first_bit, last_bit):
+        bitmap |= 1 << bit
+    control[0:SPARSE_HEADER.size] = SPARSE_HEADER.pack(signature, magic, key_length, last_block, last_length)
+    control[SPARSE_HEADER.size:SPARSE_HEADER.size + SPARSE_CHILD_MAP] = bitmap.to_bytes(SPARSE_CHILD_MAP, "little")
+
+
+def _child_spans(control: bytes, size: int) -> List[Tuple[int, int]]:
+    """The byte spans of a child that hold data, by its map and its partial last block."""
+    _, _, _, last_block, last_length = SPARSE_HEADER.unpack_from(control, 0)
+    bitmap = int.from_bytes(control[SPARSE_HEADER.size:SPARSE_HEADER.size + SPARSE_CHILD_MAP], "little")
+    spans = [(bit * SPARSE_BLOCK, (bit + 1) * SPARSE_BLOCK) for bit in range(SPARSE_CHILD_MAP * 8) if bitmap >> bit & 1]
+    if 0 <= last_block < SPARSE_CHILD_MAP * 8 and 0 < last_length < SPARSE_BLOCK:
+        spans.append((last_block * SPARSE_BLOCK, last_block * SPARSE_BLOCK + last_length))
+    spans = [(start, min(end, size)) for start, end in spans if start < size]
+    return [(start, end) for start, end in _merge_spans(spans)]
+
+
+def _merge_spans(spans: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    merged: List[Tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _merge_ranges(ranges: List[Tuple[int, bytes]]) -> List[Tuple[int, bytes]]:
+    """(offset, data) pieces sorted and joined where they touch or overlap (later data wins)."""
+    merged: List[Tuple[int, bytearray]] = []
+    for offset, data in sorted(ranges, key=lambda item: item[0]):
+        if not data:
+            continue
+        if merged and offset <= merged[-1][0] + len(merged[-1][1]):
+            start, buffer = merged[-1]
+            buffer[offset - start:offset - start + len(data)] = data
+        else:
+            merged.append((offset, bytearray(data)))
+    return [(offset, bytes(data)) for offset, data in merged]
+
+
+def _old_enough(node: Optional[_Node], list_id: int) -> bool:
+    """Eviction::NodeIsOldEnough."""
+    if node is None:
+        return False
+    hours = (chrome_time() - node.last_used) / 3600e6
+    return int(hours) > TARGET_HOURS * (1 << list_id)
+
+
+def _select_list(operation: _Operation, nodes: List[Optional[_Node]]) -> int:
+    """Eviction::SelectListByLength."""
+    data_entries = operation.field(8) - operation.lru("sizes", DELETED)
+    if operation.lru("sizes", NO_USE) > data_entries // 3:
+        return NO_USE
+    chosen = LOW_USE if operation.lru("sizes", LOW_USE) > data_entries // 3 else HIGH_USE
+    if not _old_enough(nodes[chosen], NO_USE) and operation.lru("sizes", NO_USE) > data_entries // 10:
+        chosen = NO_USE
+    return chosen
+
+
+def _should_trim_deleted(operation: _Operation) -> bool:
+    """Eviction::ShouldTrimDeleted."""
+    entries = operation.field(8)
+    load = entries * 100 // operation.table_len
+    max_length = entries * 2 // 5 if load < 25 else entries // 4
+    return operation.lru("sizes", DELETED) > max_length
+
+
 class BlockfileCache:
     """Chrome's block-file cache (Windows)."""
 
@@ -895,7 +993,7 @@ class BlockfileCache:
         try:
             with self._open(touch and self.writable()) as operation:
                 entry, _ = operation.find(key.encode())
-                if entry is None or entry.state != ENTRY_NORMAL or entry.flags & PARENT_ENTRY:
+                if entry is None or entry.state != ENTRY_NORMAL or entry.flags & CHILD_ENTRY:
                     return None
                 info = operation.read(entry.data_addr[0], entry.data_size[0])
                 body = operation.read(entry.data_addr[1], entry.data_size[1])
@@ -923,46 +1021,258 @@ class BlockfileCache:
         key = response.key.encode()
         streams = [response.response_info(), response.body]
         with self._open(True) as operation:
+            found, _ = operation.find(key)
+            if found is not None and found.state == ENTRY_EVICTED and not found.flags:
+                self._resurrect(operation, found, streams)  # BackendImpl::ResurrectEntry
+                return
             self._delete(operation, key)
-            entry_hash = persistent_hash(key)
-            address = operation.allocate(BLOCK_256, _entry_blocks(len(key)))
-            node = _Node(operation.allocate(RANKINGS, 1))
-            operation.nodes[node.address] = node
-            entry = _Entry(address, b"\0" * (256 * _blocks(address)))
-            entry.hash, entry.rankings_node, entry.state = entry_hash, node.address, ENTRY_NORMAL
-            entry.creation_time, entry.key_length = chrome_time(), len(key)
-            if len(key) > MAX_INTERNAL_KEY:
-                entry.long_key = operation.allocate_data(len(key) + 1)
-                operation.write(entry.long_key, key + b"\0")
-            else:
-                entry.raw[96:96 + len(key) + 1] = key + b"\0"
-            for index, data in enumerate(streams):
-                if data:
-                    entry.data_addr[index] = operation.allocate_data(len(data))
-                    entry.data_size[index] = len(data)
-                    operation.write(entry.data_addr[index], data)
-            node.contents = address
-            operation.write(address, entry.pack())
-            operation.set_field(8, operation.field(8) + 1)
-            operation.set_field(48, operation.field(48, "<q") + len(key) + sum(map(len, streams)), "<q")
-            # linked last in its bucket (BackendImpl::CreateEntryImpl), then at the head of the
-            # list of entries not used again (Eviction::OnCreateEntryV2)
-            bucket = operation.bucket(entry_hash)
-            last = operation.table(bucket)
-            if not last:
-                operation.set_table(bucket, address)
-            else:
-                parent = operation.entry(last)
-                while parent.next:
-                    parent = operation.entry(parent.next)
-                parent.next = address
-                operation.write(parent.address, parent.pack())
-            operation.insert(node, NO_USE)
+            self._create(operation, key, streams)
+
+    def _create(self, operation: _Operation, key: bytes, streams: Sequence[bytes], flags: int = 0) -> _Entry:
+        """BackendImpl::CreateEntryImpl: a new entry with these streams."""
+        entry_hash = persistent_hash(key)
+        address = operation.allocate(BLOCK_256, _entry_blocks(len(key)))
+        node = _Node(operation.allocate(RANKINGS, 1))
+        operation.nodes[node.address] = node
+        entry = _Entry(address, b"\0" * (256 * _blocks(address)))
+        entry.hash, entry.rankings_node, entry.state = entry_hash, node.address, ENTRY_NORMAL
+        entry.creation_time, entry.key_length, entry.flags = chrome_time(), len(key), flags
+        if len(key) > MAX_INTERNAL_KEY:
+            entry.long_key = operation.allocate_data(len(key) + 1)
+            operation.write(entry.long_key, key + b"\0")
+        else:
+            entry.raw[96:96 + len(key) + 1] = key + b"\0"
+        for index, data in enumerate(streams):
+            if data:
+                entry.data_addr[index] = operation.allocate_data(len(data))
+                entry.data_size[index] = len(data)
+                operation.write(entry.data_addr[index], data)
+        node.contents = address
+        operation.write(address, entry.pack())
+        operation.set_field(8, operation.field(8) + 1)
+        operation.set_field(48, operation.field(48, "<q") + len(key) + sum(map(len, streams)), "<q")
+        # linked last in its bucket (BackendImpl::CreateEntryImpl), then at the head of the
+        # list of entries not used again (Eviction::OnCreateEntryV2)
+        bucket = operation.bucket(entry_hash)
+        last = operation.table(bucket)
+        if not last:
+            operation.set_table(bucket, address)
+        else:
+            parent = operation.entry(last)
+            while parent.next:
+                parent = operation.entry(parent.next)
+            parent.next = address
+            operation.write(parent.address, parent.pack())
+        operation.insert(node, NO_USE)
+        return entry
+
+    def _resurrect(self, operation: _Operation, entry: _Entry, streams: Sequence[bytes]) -> None:
+        """An evicted entry written again: its record back, with its counters
+        (Eviction::OnCreateEntryV2)."""
+        for index, data in enumerate(streams):
+            self._write_stream(operation, entry, index, data)
+        node = operation.node(entry.rankings_node)
+        operation.remove(node, DELETED)
+        entry.refetch_count = min(entry.refetch_count + 1, 0x7FFFFFFF)
+        if entry.refetch_count > HIGH_USE_COUNT and entry.reuse_count < HIGH_USE_COUNT:
+            entry.reuse_count = HIGH_USE_COUNT
+        else:
+            entry.reuse_count = min(entry.reuse_count + 1, 0x7FFFFFFF)
+        entry.state = ENTRY_NORMAL
+        operation.write(entry.address, entry.pack())
+        operation.insert(node, _list_for(entry.reuse_count, entry.state))
+
+    @staticmethod
+    def _write_stream(operation: _Operation, entry: _Entry, index: int, data: bytes,
+                      offset: Optional[int] = None) -> None:
+        """Stream index of entry made data, or data written at offset in it (the stream grows,
+        zeros in between); moved to the storage its size calls for, as EntryImpl does."""
+        size, address = max(0, entry.data_size[index]), entry.data_addr[index]
+        if offset is not None:
+            old = bytearray(operation.read(address, size) if size else b"")
+            if len(old) < offset:
+                old += bytes(offset - len(old))
+            old[offset:offset + len(data)] = data
+            data = bytes(old)
+        operation.free(address)
+        entry.data_addr[index] = operation.allocate_data(len(data)) if data else 0
+        entry.data_size[index] = len(data)
+        if data:
+            operation.write(entry.data_addr[index], data)
+        operation.write(entry.address, entry.pack())
+        operation.set_field(48, max(0, operation.field(48, "<q") + len(data) - size), "<q")
+
+    def put_headers(self, response: StoredResponse) -> None:
+        """Rewrite the stored headers of response.key (its stream 0) and nothing else: after a
+        304, for a sparse entry whose data stays."""
+        with self._open(True) as operation:
+            entry, _ = operation.find(response.key.encode())
+            if entry is not None and entry.state == ENTRY_NORMAL:
+                self._write_stream(operation, entry, 0, response.response_info())
+
+    # sparse entries (206 responses)
+
+    @staticmethod
+    def _child_key(key: bytes, signature: int, child: int) -> bytes:
+        return b"Range_" + key + b":%x:%x" % (signature, child)  # SparseControl::GenerateChildName
+
+    def put_sparse(self, response: StoredResponse, offset: int, data: bytes) -> None:
+        """Write data at offset of the sparse entry of response.key (made with response's headers
+        if there is none: an existing one keeps its own, as Chrome)."""
+        key = response.key.encode()
+        with self._open(True) as operation:
+            parent, _ = operation.find(key)
+            if parent is not None and (parent.state != ENTRY_NORMAL or not parent.flags & PARENT_ENTRY
+                                       or parent.data_size[SPARSE_INDEX] < SPARSE_HEADER.size):
+                self._delete(operation, key)
+                parent = None
+            if parent is None:  # SparseControl::CreateSparseEntry
+                header = SPARSE_HEADER.pack(chrome_time(), INDEX_MAGIC, len(key), 0, 0)
+                parent = self._create(operation, key, [response.response_info(), b"", header + bytes(SPARSE_CHILD_MAP)],
+                                      PARENT_ENTRY)
+            index = operation.read(parent.data_addr[SPARSE_INDEX], parent.data_size[SPARSE_INDEX])
+            signature = struct.unpack_from("<q", index, 0)[0]
+            children = bytearray(index[SPARSE_HEADER.size:])
+            position = 0
+            while position < len(data):
+                absolute = offset + position
+                child, child_offset = absolute >> 20, absolute & (SPARSE_CHILD_SIZE - 1)
+                length = min(len(data) - position, SPARSE_CHILD_SIZE - child_offset)
+                self._write_child(operation, key, signature, child, child_offset, data[position:position + length])
+                if child >= len(children) * 8:  # Bitmap::Resize, by 32 bits
+                    children += bytes((child // 32 + 1) * 4 - len(children))
+                children[child // 8] |= 1 << (child % 8)
+                position += length
+            if bytes(children) != index[SPARSE_HEADER.size:]:
+                self._write_stream(operation, parent, SPARSE_INDEX, index[:SPARSE_HEADER.size] + bytes(children))
+
+    def _write_child(self, operation: _Operation, key: bytes, signature: int, child: int, child_offset: int,
+                     data: bytes) -> None:
+        child_key = self._child_key(key, signature, child)
+        entry, _ = operation.find(child_key)
+        if entry is not None and entry.state != ENTRY_NORMAL:
+            self._delete(operation, child_key)
+            entry = None
+        if entry is None:  # SparseControl::InitChildData
+            control = SPARSE_HEADER.pack(signature, INDEX_MAGIC, len(key), -1, 0) + bytes(SPARSE_CHILD_MAP)
+            entry = self._create(operation, child_key, [b"", b"", control], CHILD_ENTRY)
+        control = bytearray(operation.read(entry.data_addr[SPARSE_INDEX], entry.data_size[SPARSE_INDEX]))
+        self._write_stream(operation, entry, SPARSE_DATA, data, child_offset)
+        _update_range(control, child_offset, len(data))
+        operation.write(entry.data_addr[SPARSE_INDEX], bytes(control))
+
+    def sparse_ranges(self, key: str, touch: bool = True) -> List[Tuple[int, bytes]]:
+        """The data of the sparse entry of key that Chrome counts as there (whole blocks of 1 KiB,
+        and the partial block a write left at its end), as (offset, data), merged."""
+        raw = key.encode()
+        found: List[Tuple[int, bytes]] = []
+        try:
+            with self._open(touch and self.writable()) as operation:
+                parent, _ = operation.find(raw)
+                if parent is None or parent.state != ENTRY_NORMAL or not parent.flags & PARENT_ENTRY:
+                    return []
+                index = operation.read(parent.data_addr[SPARSE_INDEX], parent.data_size[SPARSE_INDEX])
+                signature = struct.unpack_from("<q", index, 0)[0]
+                children = int.from_bytes(index[SPARSE_HEADER.size:], "little")
+                child = 0
+                while children >> child:
+                    if children >> child & 1:
+                        entry, _ = operation.find(self._child_key(raw, signature, child))
+                        if entry is not None and entry.state == ENTRY_NORMAL:
+                            control = operation.read(entry.data_addr[SPARSE_INDEX], entry.data_size[SPARSE_INDEX])
+                            data = operation.read(entry.data_addr[SPARSE_DATA], max(0, entry.data_size[SPARSE_DATA]))
+                            found += [(child * SPARSE_CHILD_SIZE + start, data[start:end])
+                                      for start, end in _child_spans(control, len(data))]
+                            if operation.write_mode:
+                                self._use(operation, entry)
+                    child += 1
+        except (OSError, ValueError, struct.error):
+            return []
+        return _merge_ranges(found)
+
+    # eviction
+
+    def evict(self, max_bytes: int) -> int:
+        """Chrome's eviction once the cache holds more than max_bytes (Eviction::TrimCacheV2):
+        down to max_bytes less 1 MiB, by passes of up to 21 entries from the tail of one list (the
+        first whose oldest entry is old enough, else chosen by the lists' lengths). An evicted
+        entry loses its data and its record goes to the list of deleted entries, which is cut
+        when too long (Eviction::TrimDeleted). The number evicted."""
+        evicted = 0
+        with self._open(True) as operation:
+            if operation.field(48, "<q") <= max_bytes:
+                return 0
+            target = max(0, max_bytes - CLEAN_UP_MARGIN)
+            while operation.field(48, "<q") > target:
+                tails = [operation.lru("tails", list_id) for list_id in (NO_USE, LOW_USE, HIGH_USE)]
+                nodes = [operation.node(tail) if tail else None for tail in tails]
+                chosen = next((list_id for list_id in range(3) if _old_enough(nodes[list_id], list_id)), None)
+                if chosen is None:
+                    chosen = _select_list(operation, nodes)
+                count = 0
+                while operation.field(48, "<q") > target and count <= MAX_EVICTED_PER_PASS:
+                    tail = operation.lru("tails", chosen)
+                    if not tail:
+                        break
+                    entry = operation.entry(operation.node(tail).contents)
+                    if not entry.valid():
+                        break
+                    self._evict(operation, entry)
+                    count += 1
+                if not count:
+                    break
+                evicted += count
+            while _should_trim_deleted(operation):
+                for _ in range(MAX_DELETED_PER_CALL):
+                    tail = operation.lru("tails", DELETED)
+                    if not tail:
+                        break
+                    entry = operation.entry(operation.node(tail).contents)
+                    if not entry.valid() or not self._delete(operation, operation.key(entry)):
+                        return evicted
+                else:
+                    continue
+                break
+        return evicted
+
+    def _evict(self, operation: _Operation, entry: _Entry) -> None:
+        """Eviction::EvictEntry: the data deleted (and a sparse entry's children), the record moved
+        to the list of deleted entries."""
+        if entry.flags & PARENT_ENTRY:
+            self._delete_children(operation, entry, operation.key(entry))
+        node = operation.node(entry.rankings_node)
+        operation.remove(node, _list_for(entry.reuse_count, entry.state))
+        for index in range(4):
+            if entry.data_size[index] > 0 or entry.data_addr[index]:
+                operation.free(entry.data_addr[index])
+                operation.set_field(48, max(0, operation.field(48, "<q") - max(0, entry.data_size[index])), "<q")
+                entry.data_addr[index], entry.data_size[index] = 0, 0
+        entry.state = ENTRY_EVICTED
+        operation.write(entry.address, entry.pack())
+        operation.insert(node, DELETED)
+
+    def _delete_children(self, operation: _Operation, entry: _Entry, key: bytes) -> None:
+        """SparseControl::DeleteChildren."""
+        if entry.data_size[SPARSE_INDEX] < SPARSE_HEADER.size:
+            return
+        index = operation.read(entry.data_addr[SPARSE_INDEX], entry.data_size[SPARSE_INDEX])
+        signature = struct.unpack_from("<q", index, 0)[0]
+        children = int.from_bytes(index[SPARSE_HEADER.size:], "little")
+        child = 0
+        while children >> child:
+            if children >> child & 1:
+                self._delete(operation, self._child_key(key, signature, child))
+            child += 1
 
     def _delete(self, operation: _Operation, key: bytes) -> bool:
         entry, parent = operation.find(key)
         if entry is None:
             return False
+        if entry.flags & PARENT_ENTRY:
+            self._delete_children(operation, entry, key)
+            entry, parent = operation.find(key)  # the bucket chain may have changed
+            if entry is None:
+                return False
         if parent is None:
             operation.set_table(operation.bucket(entry.hash), entry.next)
         else:
@@ -987,22 +1297,6 @@ class BlockfileCache:
         with self._open(True) as operation:
             return self._delete(operation, key.encode())
 
-    def trim(self, target: int) -> int:
-        """Evict entries until the cache holds at most target bytes, the least recently used
-        first (the oldest tail of the eviction lists); the number evicted."""
-        evicted = 0
-        with self._open(True) as operation:
-            while operation.field(48, "<q") > target:
-                tails = [operation.lru("tails", list_id) for list_id in (NO_USE, LOW_USE, HIGH_USE)]
-                nodes = [operation.node(tail) for tail in tails if tail]
-                if not nodes:
-                    break
-                oldest = min(nodes, key=lambda node: node.last_used)
-                entry = operation.entry(oldest.contents)
-                if not entry.valid() or not self._delete(operation, operation.key(entry)):
-                    break
-                evicted += 1
-        return evicted
 
     def keys(self) -> List[str]:
         found: List[str] = []
@@ -1018,7 +1312,7 @@ class BlockfileCache:
                     entry = operation.entry(address)
                     if not entry.valid():
                         break
-                    if entry.state == ENTRY_NORMAL:
+                    if entry.state == ENTRY_NORMAL and not entry.flags & CHILD_ENTRY:
                         found.append(operation.key(entry).decode("latin-1"))
                     address = entry.next
         finally:
@@ -1043,6 +1337,13 @@ SIMPLE_VERSION = 9
 SIMPLE_FAKE_INDEX = struct.Struct("<QIIII")  # FakeIndexData (24 bytes)
 SIMPLE_HEADER = struct.Struct("<QIIII")  # SimpleFileHeader (24 bytes)
 SIMPLE_EOF = struct.Struct("<QIIII")  # SimpleFileEOF (24 bytes)
+SIMPLE_SPARSE_RANGE = struct.Struct("<QQQII")  # SimpleFileSparseRangeHeader (32 bytes), then the data
+SIMPLE_SPARSE_MAGIC = 0xEB97BF016553676B
+SIMPLE_SPARSE_VERSION = 9  # the version in the header of a sparse file Chrome 158 writes
+# Eviction (SimpleIndex::StartEvictionIfNeeded): past the maximum less 5 %, down to less 10 %,
+# the entries of highest (seconds since last use) x (size + 512) first.
+SIMPLE_EVICTION_MARGIN_DIVISOR = 20
+SIMPLE_ENTRY_OVERHEAD = 512
 EOF_HAS_CRC32 = 1
 EOF_HAS_KEY_SHA256 = 2
 
@@ -1104,9 +1405,25 @@ class SimpleCache:
     def __len__(self) -> int:
         return len(self._files())
 
+    def _entry_files(self) -> List[Tuple[str, int, float]]:
+        """Each entry: its name (the _0 file), its size as the index counts it (its files, by
+        256 bytes) and its last use (in seconds, the time get() sets)."""
+        found = []
+        for name in self._files():
+            total, used = 0, None
+            for suffix in ("0", "1", "s"):
+                with suppress(OSError):
+                    info = os.stat(os.path.join(self.directory, f"{name[:-2]}_{suffix}"))
+                    total += info.st_size
+                    if suffix == "0":
+                        used = info.st_mtime
+            if used is not None:
+                found.append((name, (total + 255) >> 8 << 8, used))
+        return found
+
     @property
     def size(self) -> int:
-        return sum(os.path.getsize(os.path.join(self.directory, name)) for name in self._files())
+        return sum(size for _, size, _ in self._entry_files())
 
     def _read(self, path: str, key: Optional[bytes]) -> Optional[Tuple[bytes, bytes, bytes]]:
         with open(path, "rb") as file:
@@ -1159,7 +1476,7 @@ class SimpleCache:
         with suppress(OSError):
             os.remove(os.path.join(self.directory, "index-dir", "the-real-index"))
 
-    def put(self, response: StoredResponse) -> None:
+    def put(self, response: StoredResponse, keep_sparse: bool = False) -> None:
         key = response.key.encode()
         info, body = response.response_info(), response.body
         data = bytearray(SIMPLE_HEADER.pack(SIMPLE_INITIAL_MAGIC, SIMPLE_ENTRY_VERSION, len(key),
@@ -1173,30 +1490,121 @@ class SimpleCache:
             temporary = os.path.join(self.directory, f".stealthwright-{os.getpid()}-{threading.get_ident()}")
             with open(temporary, "wb") as file:
                 file.write(data)
-            for index in (1, "s"):
+            for index in (1,) if keep_sparse else (1, "s"):
                 with suppress(OSError):
                     os.remove(f"{path[:-2]}_{index}")
             os.replace(temporary, path)
             self._forget_index()
 
-    def trim(self, target: int) -> int:
-        """Evict entries until their files hold at most target bytes, the least recently used
-        first: by modification time, which get() sets on use (any read of a file may move its
-        access time, so it says nothing here); the number evicted."""
+    def put_headers(self, response: StoredResponse) -> None:
+        """Rewrite the stored headers of response.key and nothing else (the data of a sparse
+        entry stays)."""
         with self._lock:
-            files = []
-            for name in self._files():
-                with suppress(OSError):
-                    info = os.stat(os.path.join(self.directory, name))
-                    files.append((info.st_mtime, info.st_size, name))
-            total, evicted = sum(size for _, size, _ in files), 0
-            for _, size, name in sorted(files):
-                if total <= target:
+            if os.path.exists(self._path(response.key.encode())):
+                self.put(StoredResponse(response.key, response.status, response.reason, response.headers, b"",
+                                        response.request_time, response.response_time, vary=response.vary,
+                                        alpn=response.alpn, remote=response.remote, vary_kind=response.vary_kind,
+                                        certificates=response.certificates, cert_status=response.cert_status,
+                                        connection_status=response.connection_status), keep_sparse=True)
+
+    # sparse entries (206 responses): a _s file of ranges, each with its header
+
+    def _sparse(self, key: bytes) -> List[List[Any]]:
+        """The ranges of the sparse file of key: [offset, data, crc], in file order."""
+        try:
+            with open(self._path(key)[:-2] + "_s", "rb") as file:
+                data = file.read()
+        except OSError:
+            return []
+        if len(data) < SIMPLE_HEADER.size:
+            return []
+        magic, _, key_length, key_hash, _ = SIMPLE_HEADER.unpack_from(data, 0)
+        if magic != SIMPLE_INITIAL_MAGIC or data[SIMPLE_HEADER.size:SIMPLE_HEADER.size + key_length] != key:
+            return []
+        ranges, position = [], SIMPLE_HEADER.size + key_length
+        while position + SIMPLE_SPARSE_RANGE.size <= len(data):
+            range_magic, offset, length, crc, _ = SIMPLE_SPARSE_RANGE.unpack_from(data, position)
+            start = position + SIMPLE_SPARSE_RANGE.size
+            if range_magic != SIMPLE_SPARSE_MAGIC or start + length > len(data):
+                break
+            ranges.append([offset, data[start:start + length], crc])
+            position = start + length
+        return ranges
+
+    def put_sparse(self, response: StoredResponse, offset: int, data: bytes) -> None:
+        """Write data at offset of the sparse entry of response.key (made with response's headers
+        if there is none), as SimpleSynchronousEntry::WriteSparseData: the parts over existing
+        ranges written in them (their CRC kept only if a range is rewritten whole), the gaps
+        appended as new ranges."""
+        key = response.key.encode()
+        with self._lock:
+            stored = self.get(response.key, touch=False)
+            fresh = stored is None or stored.status != 206
+            if fresh:
+                self.put(StoredResponse(response.key, response.status, response.reason, response.headers, b"",
+                                        response.request_time, response.response_time, vary=response.vary,
+                                        alpn=response.alpn, remote=response.remote, vary_kind=response.vary_kind,
+                                        certificates=response.certificates, cert_status=response.cert_status,
+                                        connection_status=response.connection_status))
+            ranges = [] if fresh else self._sparse(key)
+            end, cursor, appended = offset + len(data), offset, []
+            for item in sorted(ranges, key=lambda r: r[0]):
+                range_start, range_end = item[0], item[0] + len(item[1])
+                if range_end <= cursor or range_start >= end:
+                    continue
+                if range_start > cursor:
+                    appended.append([cursor, data[cursor - offset:range_start - offset]])
+                start, stop = max(cursor, range_start), min(end, range_end)
+                buffer = bytearray(item[1])
+                buffer[start - range_start:stop - range_start] = data[start - offset:stop - offset]
+                item[1] = bytes(buffer)
+                item[2] = zlib.crc32(item[1]) if start == range_start and stop == range_end else 0
+                cursor = stop
+            if cursor < end:
+                appended.append([cursor, data[cursor - offset:]])
+            ranges += [[start, chunk, zlib.crc32(chunk)] for start, chunk in appended]
+            out = bytearray(SIMPLE_HEADER.pack(SIMPLE_INITIAL_MAGIC, SIMPLE_SPARSE_VERSION, len(key), persistent_hash(key), 0))
+            out += key
+            for start, chunk, crc in ranges:
+                out += SIMPLE_SPARSE_RANGE.pack(SIMPLE_SPARSE_MAGIC, start, len(chunk), crc, 0) + chunk
+            path = self._path(key)[:-2] + "_s"
+            temporary = os.path.join(self.directory, f".stealthwright-{os.getpid()}-{threading.get_ident()}")
+            with open(temporary, "wb") as file:
+                file.write(out)
+            os.replace(temporary, path)
+            self._forget_index()
+
+    def sparse_ranges(self, key: str, touch: bool = True) -> List[Tuple[int, bytes]]:
+        """The data of the sparse entry of key, as (offset, data), merged."""
+        raw = key.encode()
+        ranges = self._sparse(raw)
+        if ranges and touch and self.writable():
+            with self._lock, suppress(OSError):
+                os.utime(self._path(raw))
+                self._forget_index()
+        return _merge_ranges([(offset, data) for offset, data, _ in ranges])
+
+    def evict(self, max_bytes: int) -> int:
+        """Chrome's eviction (SimpleIndex::StartEvictionIfNeeded): once the entries take more than
+        max_bytes less 5 %, those of highest (seconds since last use) x (size + 512) go first,
+        down to max_bytes less 10 %; the number evicted."""
+        high = max_bytes - max_bytes // SIMPLE_EVICTION_MARGIN_DIVISOR
+        low = max_bytes - 2 * (max_bytes // SIMPLE_EVICTION_MARGIN_DIVISOR)
+        with self._lock:
+            entries = self._entry_files()
+            total = sum(size for _, size, _ in entries)
+            if total <= high:
+                return 0
+            now = int(time.time())
+            ranked = sorted(entries, key=lambda e: (-(max(0, now - int(e[2])) * (e[1] + SIMPLE_ENTRY_OVERHEAD)), e[0]))
+            evicted, freed = 0, 0
+            for name, size, _ in ranked:
+                if freed >= total - low:
                     break
                 for suffix in ("0", "1", "s"):
                     with suppress(OSError):
                         os.remove(os.path.join(self.directory, f"{name[:-2]}_{suffix}"))
-                total, evicted = total - size, evicted + 1
+                freed, evicted = freed + size, evicted + 1
             if evicted:
                 self._forget_index()
             return evicted

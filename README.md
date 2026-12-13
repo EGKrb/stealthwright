@@ -1,6 +1,7 @@
 # stealthwright
 
-Playwright pour Python avec un driver Chromium que la détection d'automatisation ne voit pas.
+Playwright pour Python avec un driver que la détection d'automatisation ne voit pas : Chromium
+d'abord, Firefox et WebKit aussi (voir plus bas).
 S'utilise comme Playwright : seul l'import change.
 
 ```py
@@ -162,7 +163,7 @@ with Session(context) as http:                         # proxy=... : le même qu
 | En-têtes | User agent, Client Hints, `Accept` et `Accept-Language`, lus une fois dans le contexte (une page ouverte puis fermée sur une adresse servie par le navigateur lui-même) ou repris d'une empreinte `stealthwright.fingerprint` (`Session(fingerprint=fp)`). |
 | Ordre et valeurs des en-têtes | Ceux de Chrome, relevés sur ses trames HTTP/2, pour une navigation (lien, URL tapée, formulaire) et pour un `fetch()`. `Sec-Fetch-Site`, `Sec-Fetch-Mode`, `Sec-Fetch-Dest`, `Sec-Fetch-User`, `Referer` (strict-origin-when-cross-origin), `Origin`, `Priority` et `Content-Type` sont calculés comme Chrome les donne. curl-impersonate imposerait son propre ordre (cookie après `priority`, `cache-control: max-age=0` ajouté) : l'ordre de Chrome lui est passé à chaque requête. En HTTP/1.1 (`http://`, ou un serveur HTTPS sans HTTP/2), `Connection: keep-alive` suit `Host` et `Priority` n'est pas envoyé, comme chez Chrome ; en `http://`, pas de proposition `h2c`. |
 | Cache HTTP | Un cache privé comme celui de Chrome (RFC 9111), avec ses clés (partition réseau : site de la page, ou de l'URL pour une navigation, marquée si elle vient d'un autre site ; puis l'URL), en mémoire ou sur disque dans le format même de Chrome (voir ci-dessous) : une réponse fraîche (`max-age`, `Expires`, ou 10 % de l'âge de `Last-Modified`) est resservie sans requête, une réponse périmée est revalidée par `If-None-Match` / `If-Modified-Since` (placés après `Cookie`, comme Chrome) et un 304 met à jour ses en-têtes. Dans la fenêtre `stale-while-revalidate`, la réponse périmée est servie tout de suite et revalidée en arrière-plan, comme dans Chrome (`response.stale`). `Vary`, `no-store`, `no-cache` et l'invalidation après un POST/PUT/DELETE sont respectés, et le cache ne garde pas les `Set-Cookie`. `cache=` reprend les modes de `fetch()` (`"no-cache"` pour un rechargement, `"reload"`, `"no-store"`, `"force-cache"`), avec les en-têtes que Chrome ajoute (`Cache-Control: max-age=0`, ou `Pragma` et `Cache-Control: no-cache` en tête). `response.from_cache` et `response.revalidated` le disent. `Session(cache=False)` le coupe, et un `HttpCache()` peut servir plusieurs sessions. |
-| Cache sur disque | `cache="dossier"` ou `HttpCache("dossier")` écrit le cache dans le format de Chrome (`stealthwright.chrome_cache`) : le cache à blocs de Windows (`index`, `data_0` à `data_3`, `f_xxxxxx` au-delà de 16 Ko) ou le cache « simple » de Linux et macOS (un fichier par entrée), celui que Chrome utilise sur le système, ou celui déjà présent dans le dossier. Chaque entrée a la clé de Chrome, la réponse sérialisée comme Chrome (`net::HttpResponseInfo` : dates, en-têtes, empreinte `Vary` SHA-256, adresse, ALPN) et le corps. `HttpCache.for_profile(user_data_dir)` ouvre le cache d'un profil (celui de `launch_persistent_context`) : la session sert ce que le navigateur a mis en cache (corps gzip, brotli ou zstd décodés) et le navigateur sert ce que la session a mis en cache, vérifié dans les deux sens en HTTP et en HTTPS (DevTools : `fromDiskCache`). Chrome doit être fermé pour écrire ; pendant qu'il tourne, la session garde ses nouvelles réponses en mémoire et les écrit à sa fermeture ou à `cache.flush()` si le navigateur s'est fermé entre-temps. Le corps est écrit décodé (sans `Content-Encoding`, `Content-Length` ajusté), ce que Chrome sert tel quel. Une entrée HTTPS garde aussi, comme celles de Chrome, la chaîne de certificats du serveur et l'état de la connexion (version TLS ou QUIC, suite de chiffrement), relevés à chaque nouvelle connexion (`CURLOPT_CERTINFO`) et gardés par origine pour les connexions réutilisées. Lire une entrée compte comme un usage, comme dans Chrome : le cache à blocs augmente son compteur et la remonte en tête de sa liste d'éviction (entrées utilisées une fois, puis souvent dès la dixième), le cache simple met à jour les dates de son fichier. `HttpCache(dossier, max_disk_bytes=…)` évince les entrées les moins récemment utilisées au-delà de cette taille (jusqu'à 90 %) ; par défaut rien n'est évincé, ce qui laisse le cache d'un profil au Chrome qui le possède. Une requête `Range` part avec `Accept-Encoding: identity`, `Range` en dernier comme Chrome, et une entrée complète et fraîche la sert : un 206 découpé dedans (`Content-Range`). |
+| Cache sur disque | `cache="dossier"` ou `HttpCache("dossier")` écrit le cache dans le format de Chrome (`stealthwright.chrome_cache`) : le cache à blocs de Windows (`index`, `data_0` à `data_3`, `f_xxxxxx` au-delà de 16 Ko) ou le cache « simple » de Linux et macOS (un fichier par entrée), celui que Chrome utilise sur le système, ou celui déjà présent dans le dossier. Chaque entrée a la clé de Chrome, la réponse sérialisée comme Chrome (`net::HttpResponseInfo` : dates, en-têtes, empreinte `Vary` SHA-256, adresse, ALPN) et le corps. `HttpCache.for_profile(user_data_dir)` ouvre le cache d'un profil (celui de `launch_persistent_context`) : la session sert ce que le navigateur a mis en cache (corps gzip, brotli ou zstd décodés) et le navigateur sert ce que la session a mis en cache, vérifié dans les deux sens en HTTP et en HTTPS (DevTools : `fromDiskCache`). Chrome doit être fermé pour écrire ; pendant qu'il tourne, la session garde ses nouvelles réponses en mémoire et les écrit à sa fermeture ou à `cache.flush()` si le navigateur s'est fermé entre-temps. Le corps est écrit décodé (sans `Content-Encoding`, `Content-Length` ajusté), ce que Chrome sert tel quel. Une entrée HTTPS garde aussi, comme celles de Chrome, la chaîne de certificats du serveur et l'état de la connexion (version TLS ou QUIC, suite de chiffrement), relevés à chaque nouvelle connexion (`CURLOPT_CERTINFO`) et gardés par origine pour les connexions réutilisées. Lire une entrée compte comme un usage, comme dans Chrome : le cache à blocs augmente son compteur et la remonte en tête de sa liste d'éviction (entrées utilisées une fois, puis souvent dès la dixième), le cache simple met à jour les dates de son fichier. `HttpCache(dossier, max_disk_bytes=…)` évince au-delà de cette taille avec les règles de Chrome : pour le cache à blocs, celles de son éviction « V2 » (à partir de la taille maximale, jusqu'à 1 Mo en dessous ; d'abord la liste dont la plus ancienne entrée a dépassé son âge cible, 7 jours doublés à chaque liste, sinon la liste la plus longue rapportée à sa part ; 20 entrées par passe ; une entrée évincée perd ses données mais reste en tombe dans la liste des supprimées, qui est réduite comme le fait Chrome, et revit si elle est réécrite) ; pour le cache simple, celles de son index (à partir de 95 % de la taille, jusqu'à 90 %, les fichiers au plus haut score âge × taille d'abord). Par défaut rien n'est évincé, ce qui laisse le cache d'un profil au Chrome qui le possède. Une requête `Range` part avec `Accept-Encoding: identity`, `Range` puis `If-Range` en dernier comme Chrome. Une entrée complète et fraîche la sert (un 206 découpé dedans). Les réponses 206 sont stockées comme Chrome les stocke, en entrées « sparse » : dans le cache à blocs, une entrée parente (en-têtes du 206, carte de ses enfants) et des entrées enfants de 1 Mo (`Range_<clé>:…`, carte des blocs de 1 Ko), dans le cache simple un fichier `_s` de plages ; en mémoire, les morceaux reçus. Une requête suivante prend dans le cache ce qu'il a et ne demande au réseau que les trous, dans l'ordre et avec les en-têtes de Chrome (premier segment validé par `If-None-Match` / `If-Modified-Since`, trous suivants par `If-Range`, tout redemandé si la ressource a changé) ; vérifié en comparant les requêtes de la session et celles de Chrome sur les mêmes scénarios, et Chrome sert sans requête les entrées sparse que la session a écrites. |
 | Cookies | Ceux du contexte, dans les deux sens. Un cookie du navigateur part avec les requêtes, un `Set-Cookie` reçu (ou une suppression) arrive dans le navigateur. Sans contexte, ils restent dans `session.cookies`. |
 | Redirections | Suivies une à une comme Chrome : 303 (et 301/302 après un POST) en GET, 307/308 gardent méthode et corps, cookies relus à chaque étape, au plus 20. `response.history` les garde. |
 
@@ -193,6 +194,56 @@ curl_cffi seul reçoit le défi (403). Une fois le défi passé par le navigateu
 obtient la page (200), en navigation comme en `fetch`. La même `Session` sans les cookies reçoit de
 nouveau le défi.
 
+## Firefox et WebKit
+
+`p.firefox` et `p.webkit` sont patchés aussi ; la page de détection (`tests/pages/detect.html`) ne
+les voit plus, alors qu'elle voit ceux de Playwright d'origine :
+
+| | Playwright d'origine | stealthwright |
+| --- | --- | --- |
+| Firefox : coût de `console.log` | rapport d'environ 40 | environ 5 |
+| Firefox : `navigator.webdriver` | `true` | `false` |
+| WebKit : coût de `console.log` | rapport d'environ 58 | environ 1 |
+| WebKit : `navigator.webdriver` | `true` | `false` |
+| WebKit hors macOS : `navigator.platform` | `Win32` avec un user agent de Mac | `MacIntel` |
+
+**Firefox.** Juggler, le serveur d'automatisation de Playwright, est du JavaScript rangé dans
+l'archive `omni.ja` du navigateur. Le driver la patche au lancement :
+
+- la console : Juggler écoute chaque appel de console des pages et de leurs workers et l'envoie au
+  driver avec un aperçu de ses arguments. Cet écouteur n'est branché que tant qu'un client écoute
+  `console`, par page et par contexte (les pages créées ensuite le lisent dès leur démarrage) ;
+- `navigator.webdriver` : le getter C++ du Firefox de Playwright dit toujours `true`. Chaque nouvelle
+  fenêtre d'une page (y compris le premier `about:blank` et les iframes) reçoit un getter qui appelle
+  l'original, avec les mêmes contrôles du receveur et les mêmes erreurs, puis répond `false`. Exporté
+  depuis le contexte privilégié, il a l'air natif : nom `get webdriver`, longueur, `toString`, pile
+  d'erreur sans frame de Juggler.
+
+L'installation partagée du navigateur n'est pas modifiée (Playwright d'origine s'en sert toujours).
+Au premier lancement de chaque build de Firefox, le driver en fait une copie à côté
+(`ms-playwright/firefox-<révision>/stealthwright-<clé>/`), faite de liens physiques : mêmes fichiers,
+pas d'espace disque, sauf `omni.ja` réécrit (environ une demi-seconde). La clé couvre les patchs et
+l'`omni.ja` d'origine ; une copie périmée est supprimée, et `playwright install` supprime la copie avec
+la révision. Chaque patch de Juggler doit trouver son texte exactement une fois, sinon le lancement
+échoue avec le nom du fichier : un build de Firefox non prévu n'est jamais lancé à moitié patché. Un
+`executable_path` donné à la main n'est pas patché.
+
+**WebKit.** Le navigateur est du code natif, rien n'y est en JavaScript :
+
+- la console : le domaine `Console`, activé par Playwright dès le départ, rend `console.log` environ
+  quarante fois plus cher. Il n'est activé que tant qu'un client écoute `console` ou `pageerror` (WebKit
+  donne les erreurs de page sous forme de messages de console), sur la page, ses frames et ses workers.
+  Activé plus tard sur une session, il renvoie les messages qu'il a gardés : ils arrivent avant sa
+  réponse et sont ignorés ; une nouvelle session (autre processus après une navigation) les garde, comme
+  Playwright ;
+- `navigator.webdriver` : le WebKit de Playwright le met à `true` dans le code natif (page contrôlée par
+  l'automatisation), et aucune commande du protocole ne le change. Le script d'amorçage, exécuté dans
+  chaque nouveau document avant ses scripts, pose un getter qui répond `false` : une fonction liée
+  (`bind`), que JavaScriptCore affiche comme du code natif avec le nom de sa cible
+  (`function webdriver() { [native code] }`), avec le nom et la longueur du getter d'origine ;
+- `navigator.platform` : hors macOS, l'user agent du WebKit de Playwright est celui de Safari sur Mac,
+  et la plateforme disait `Win32` ; avec un user agent de Mac, elle dit `MacIntel` (`Page.overridePlatform`).
+
 ## Console, erreurs de page et fonctions exposées
 
 `page.on("console")`, `context.on("console")`, `page.on("pageerror")` et `context.on("weberror")`
@@ -221,6 +272,10 @@ activé, pendant qu'un écouteur `console` est branché, sur une session CDP à 
 de Playwright. Les pages, workers dédiés et service workers sont couverts, mais pas les mondes isolés
 du driver. C'est le coût mesurable de Playwright d'origine (un `console.log` environ 6 fois plus cher
 qu'avec le domaine `Console`) : à n'activer que si les arguments servent.
+
+`page.set_content()` ne dépend plus de la console : Playwright attendait un `console.debug()` de la
+page pour savoir que le document était ouvert, qui ne vient pas quand la console est coupée (le
+délai expirait). Le document est écrit ouvert, son cycle de vie remis à zéro, puis il est fermé.
 
 Une fonction exposée (`expose_function`, `expose_binding`) peut être appelée dès le début du document,
 y compris depuis un script d'init ou un `<script>` du `<head>` : tant que le driver n'a pas installé le
@@ -260,14 +315,23 @@ promesse renvoyée se résout normalement.
   ni écriture possibles), et ailleurs il garde l'index en mémoire (lecture seulement) ; pour une
   requête avec le cache du navigateur pendant qu'il tourne, `page=`. Les entrées HTTPS n'ont pas le
   groupe d'échange de clés ni l'algorithme de signature (curl ne les donne pas avec BoringSSL), ni
-  les alias DNS. Les réponses partielles (206) ne sont pas stockées : Chrome les garde en entrées
-  « sparse », que la session ne sait pas écrire ; elle sert seulement une plage depuis une entrée
-  complète. L'éviction ne suit pas les heuristiques exactes de Chrome (la queue la plus ancienne des
-  listes d'éviction, ou le fichier le plus ancien). La poignée de main d'arrière-plan passe par un
+  les alias DNS. Une entrée sparse est servie depuis le cache tant que ses morceaux couvrent la
+  plage ; Chrome n'écrit pas non plus un 206 sans validateur fort, avec `Content-Encoding` ou sans
+  longueur totale, et la session pas davantage. L'éviction suit les règles de Chrome sur la taille
+  donnée par `max_disk_bytes`, mais Chrome, lui, calcule sa taille maximale d'après l'espace libre du
+  disque : passer la sienne pour qu'ils évincent au même moment. La poignée de main d'arrière-plan passe par un
   callback curl que curl_cffi ne gère pas lui-même (posé directement sur le handle). Avec l'API
   asynchrone sous Windows, curl_cffi fait tourner ses sockets dans un thread (Playwright a besoin de
   la boucle Proactor).
-- Seul Chromium est patché ; Firefox et WebKit restent ceux de Playwright.
+- Firefox et WebKit : seuls la console, `navigator.webdriver` et la plateforme de WebKit sont
+  traités ; les messages de console ont leurs arguments, comme dans Playwright (pas de domaine
+  `Runtime` à éviter), mais l'écouteur coûte ce qu'il coûtait. Sous WebKit, écouter `pageerror`
+  active aussi le domaine `Console` (et son coût). Le getter `webdriver` de WebKit, appelé sur un
+  autre objet que `navigator`, répond `false` au lieu de lever une `TypeError`. WebKit hors macOS
+  reste un navigateur rare (polices, GPU et écran de Windows sous un user agent de Mac) : pour la
+  discrétion, préférer Chrome. Patchs vérifiés sous Windows (Firefox 162, WebKit 2405) ; la copie de
+  Firefox sous macOS (`Nightly.app`, dont la signature couvre `omni.ja`) et Linux n'a pas été essayée,
+  et les sites de détection publics n'ont été passés qu'avec Chrome.
 - L'émulation du focus (`Emulation.setFocusEmulationEnabled`) est conservée.
 
 ## Tests
@@ -285,6 +349,12 @@ sérialiseur de DevTools) ne se déclenche plus. La page mesure plutôt le coût
 `Runtime` activé, chaque appel est sérialisé pour DevTools et coûte environ 15 fois plus cher,
 rapporté à un calcul de référence. Mesuré : rapport d'environ 55 avec Playwright d'origine et
 d'environ 3 avec stealthwright.
+
+`tests/test_browsers.py` fait de même pour Firefox et WebKit (Playwright d'origine détecté,
+stealthwright non), vérifie que le getter `webdriver` a l'air natif (premier `about:blank`, iframes),
+la console seulement pendant l'écoute (pages, workers, contexte, popups, messages gardés avant
+l'écoute non renvoyés), les erreurs de page, l'absence de globale de binding, `set_content` (aussi
+avec Chromium), la plateforme de WebKit et la copie de Firefox (liens physiques, `omni.ja` à part).
 
 `tests/test_events.py` couvre la console, les erreurs de page (y compris que les domaines `Console` et
 `Debugger` ne coûtent rien tant que personne n'écoute, et que les getters `stack` et `message` propres
@@ -330,7 +400,11 @@ fichiers au-delà de 16 Ko), clés longues (sur plusieurs blocs ou à part), `Va
 et, pour le cache à blocs, les invariants que Chrome vérifie (hachages, chaînes de l'index, listes
 d'éviction et leurs compteurs, cartes d'allocation) ; la chaîne de certificats et l'état TLS des
 entrées HTTPS, l'usage compté à la lecture (listes d'éviction, dates des fichiers), l'éviction avec
-`max_disk_bytes`, et les requêtes `Range` servies depuis une entrée complète. Avec un profil Chromium (`launch_persistent_context`),
+`max_disk_bytes` selon les règles de Chrome (âge cible des listes, tombes de la liste des supprimées et
+leur réduction, résurrection, scores du cache simple, et Chrome qui rouvre le cache après), les requêtes
+`Range` servies depuis une entrée complète, et les réponses 206 : mêmes requêtes que Chrome (plages,
+validation, trous, ressource changée) sur six scénarios dans les deux formats, puis Chrome qui sert
+sans requête les entrées sparse écrites par la session, et le même travail en mémoire. Avec un profil Chromium (`launch_persistent_context`),
 la session sert les réponses que le navigateur a mises en cache, puis le navigateur relancé sert,
 sans requête, celles que la session a écrites. Il
 vérifie aussi `Alt-Svc`, et les requêtes `page=` (cookies et cache du navigateur, invisibles pour la

@@ -28,13 +28,18 @@ def server():
 
 
 @pytest.fixture(scope="session")
-def stealth():
+def playwright():
     from stealthwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(channel=CHANNEL, headless=HEADLESS)
-        yield browser
-        browser.close()
+        yield p
+
+
+@pytest.fixture(scope="session")
+def stealth(playwright):
+    browser = playwright.chromium.launch(channel=CHANNEL, headless=HEADLESS)
+    yield browser
+    browser.close()
 
 
 @pytest.fixture

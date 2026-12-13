@@ -8,6 +8,7 @@ code is reported, never half patched.
 
 from __future__ import annotations
 
+import json
 import re
 import secrets
 import string
@@ -28,6 +29,12 @@ BROWSER_TYPE = "packages/playwright-core/src/server/browserType.ts"
 SCREENSHOTTER = "packages/playwright-core/src/server/screenshotter.ts"
 BINDINGS_CONTROLLER_SOURCE = "packages/playwright-core/src/generated/bindingsControllerSource.ts"
 TRACING = "packages/playwright-core/src/server/trace/recorder/tracing.ts"
+FRAMES = "packages/playwright-core/src/server/frames.ts"
+FIREFOX = "packages/playwright-core/src/server/firefox/firefox.ts"
+FF_PAGE = "packages/playwright-core/src/server/firefox/ffPage.ts"
+FF_BROWSER = "packages/playwright-core/src/server/firefox/ffBrowser.ts"
+WK_PAGE = "packages/playwright-core/src/server/webkit/wkPage.ts"
+WK_WORKERS = "packages/playwright-core/src/server/webkit/wkWorkers.ts"
 
 
 class PatchError(RuntimeError):
@@ -189,6 +196,8 @@ function swSetEventInterest(context, event, key, page, enabled) {
   else
     context._swInterest[event].delete(key);
   return Promise.all([
+    ...context._swUpdateContextEventDomains ? [context._swUpdateContextEventDomains().catch(() => {
+    })] : [],
     ...context.pages().map((p) => p.delegate._swUpdateEventDomains?.().catch(() => {
     })),
     ...(context.serviceWorkers?.() || []).map((w) => w._swUpdateEventDomains?.().catch(() => {
@@ -520,6 +529,345 @@ BLINK_FEATURES_MERGE = """\
         return swArguments;
       }
       async waitForReadyState("""
+
+
+# Firefox: Juggler, Playwright's automation server, is JavaScript in the omni.ja archive of the
+# browser. Patched here (the anchors are checked when the browser is launched):
+# - navigator.webdriver: the C++ getter of Playwright's Firefox always says true. Each new window
+#   of a page gets a getter that calls the original one (same receiver checks, same errors) and
+#   says false; exported from the privileged scope, it looks native (name, toString, length).
+# - Console: Juggler listens to every console call of the pages (and of their workers) and sends
+#   it to the driver with previews of its arguments, which makes console.log about seven times
+#   slower, relative to plain JavaScript work. The listener is switched on only while a client
+#   listens to the event, per page (Page.swSetConsoleEnabled) and per context
+#   (Browser.swSetConsoleEnabled, which pages created later read at their start).
+# The shared install of the browser is left as it is: the driver launches a copy of it, made once
+# next to it of hard links (the same files, no disk space), but for the patched omni.ja.
+JUGGLER_PATCHES: list[tuple[str, str, str]] = [
+    ("chrome/juggler/content/content/FrameTree.js",
+     "const helper = new Helper();\n",
+     "const helper = new Helper();\nconst swPatchedWindows = new WeakSet();\n"),
+    ("chrome/juggler/content/content/FrameTree.js",
+     "  _onDOMWindowCreated(window) {\n",
+     "  _swHideWebdriver(window) {\n"
+     "    try {\n"
+     "      const key = window.Navigator?.prototype;\n"
+     "      if (!key || swPatchedWindows.has(key))\n"
+     "        return;\n"
+     "      swPatchedWindows.add(key);\n"
+     "      const prototype = window.wrappedJSObject.Navigator.prototype;\n"
+     "      const descriptor = Object.getOwnPropertyDescriptor(prototype, 'webdriver');\n"
+     "      if (!descriptor || typeof descriptor.get !== 'function')\n"
+     "        return;\n"
+     "      const original = descriptor.get;\n"
+     "      const getter = Cu.exportFunction({ get webdriver() { original.call(this); return false; } }.__lookupGetter__('webdriver'), window);\n"
+     "      Object.defineProperty(prototype, 'webdriver', { get: getter, set: undefined, enumerable: descriptor.enumerable, configurable: descriptor.configurable });\n"
+     "    } catch (e) {\n"
+     "    }\n"
+     "  }\n\n"
+     "  _onDOMWindowCreated(window) {\n"
+     "    this._swHideWebdriver(window);\n"),
+    ("chrome/juggler/content/content/FrameTree.js",
+     "    const frame = new Frame(this, this._runtime, browsingContext, parentFrame);\n",
+     "    const frame = new Frame(this, this._runtime, browsingContext, parentFrame);\n"
+     "    if (browsingContext.docShell?.domWindow)\n"
+     "      this._swHideWebdriver(browsingContext.docShell.domWindow);\n"),
+    ("chrome/juggler/content/content/FrameTree.js",
+     "  setJavaScriptDisabled(javaScriptDisabled) {\n",
+     "  swSetConsoleEnabled(enabled) {\n"
+     "    this._swConsole = enabled;\n"
+     "    this._runtime.swSetConsoleEnabled(enabled);\n"
+     "    for (const worker of this._workers.values())\n"
+     "      worker.channel().connect('runtime').emit('swSetConsoleEnabled', enabled);\n"
+     "  }\n\n"
+     "  setJavaScriptDisabled(javaScriptDisabled) {\n"),
+    ("chrome/juggler/content/content/FrameTree.js",
+     "    this._workers.set(workerDebugger, worker);\n",
+     "    this._workers.set(workerDebugger, worker);\n"
+     "    if (this._swConsole)\n"
+     "      worker.channel().connect('runtime').emit('swSetConsoleEnabled', true);\n"),
+    ("chrome/juggler/content/content/Runtime.js",
+     "    this._eventListeners = [];\n"
+     "    if (isWorker) {\n"
+     "      this._registerWorkerConsoleHandler();\n"
+     "    } else {\n"
+     "      this._registerConsoleServiceListener(Services);\n"
+     "      this._registerConsoleAPIListener(Services);\n"
+     "    }\n",
+     "    this._eventListeners = [];\n"
+     "    this._swIsWorker = isWorker;\n"
+     "    this._swConsole = null;\n"
+     "    if (!isWorker)\n"
+     "      this._registerConsoleServiceListener(Services);\n"),
+    ("chrome/juggler/content/content/Runtime.js",
+     "  _registerConsoleServiceListener(Services) {\n",
+     "  swSetConsoleEnabled(enabled) {\n"
+     "    if (!!this._swConsole === !!enabled)\n"
+     "      return;\n"
+     "    if (enabled) {\n"
+     "      const start = this._eventListeners.length;\n"
+     "      if (this._swIsWorker)\n"
+     "        this._registerWorkerConsoleHandler();\n"
+     "      else\n"
+     "        this._registerConsoleAPIListener(Services);\n"
+     "      this._swConsole = this._eventListeners.splice(start);\n"
+     "    } else {\n"
+     "      for (const tearDown of this._swConsole)\n"
+     "        tearDown.call(null);\n"
+     "      this._swConsole = null;\n"
+     "    }\n"
+     "  }\n\n"
+     "  _registerConsoleServiceListener(Services) {\n"),
+    ("chrome/juggler/content/content/Runtime.js",
+     "  dispose() {\n    for (const tearDown of this._eventListeners)\n",
+     "  dispose() {\n    this.swSetConsoleEnabled(false);\n    for (const tearDown of this._eventListeners)\n"),
+    ("chrome/juggler/content/content/WorkerMain.js",
+     "        disposeObject: this._runtime.disposeObject.bind(this._runtime),\n",
+     "        disposeObject: this._runtime.disposeObject.bind(this._runtime),\n"
+     "        swSetConsoleEnabled: enabled => this._runtime.swSetConsoleEnabled(enabled),\n"),
+    ("chrome/juggler/content/content/main.js",
+     "  const data = { channel: undefined, pageAgent: undefined, frameTree: undefined, };\n",
+     "  const data = { channel: undefined, pageAgent: undefined, frameTree: undefined, swConsole: { context: false, page: false } };\n"
+     "  const swApplyConsole = () => data.frameTree.swSetConsoleEnabled(data.swConsole.context || data.swConsole.page);\n"),
+    ("chrome/juggler/content/content/main.js",
+     "  const applySetting = {\n",
+     "  const applySetting = {\n"
+     "    swConsole: (enabled) => {\n"
+     "      data.swConsole.context = !!enabled;\n"
+     "      swApplyConsole();\n"
+     "    },\n\n"),
+    ("chrome/juggler/content/content/main.js",
+     "  data.pageAgent.setInterceptFileChooserDialog(!!pageCrossProcessCookie.interceptFileChooserDialog);\n",
+     "  data.pageAgent.setInterceptFileChooserDialog(!!pageCrossProcessCookie.interceptFileChooserDialog);\n"
+     "  data.swConsole.page = !!pageCrossProcessCookie.swConsole;\n"
+     "  swApplyConsole();\n"),
+    ("chrome/juggler/content/content/main.js",
+     "    ensurePermissions() {\n",
+     "    swSetConsoleEnabled(enabled) {\n"
+     "      data.swConsole.page = !!enabled;\n"
+     "      swApplyConsole();\n"
+     "    },\n\n"
+     "    ensurePermissions() {\n"),
+    ("chrome/juggler/content/TargetRegistry.js",
+     "    await this._channel.connect('').send('setInterceptFileChooserDialog', enabled).catch(e => {});\n  }\n",
+     "    await this._channel.connect('').send('setInterceptFileChooserDialog', enabled).catch(e => {});\n  }\n\n"
+     "  async swSetConsoleEnabled(enabled) {\n"
+     "    this.crossProcessCookie.swConsole = enabled;\n"
+     "    this._updateCrossProcessCookie();\n"
+     "    await this._channel.connect('').send('swSetConsoleEnabled', enabled).catch(e => {});\n"
+     "  }\n"),
+    ("chrome/juggler/content/protocol/PageHandler.js",
+     "  async ['Page.setInterceptFileChooserDialog']({ enabled }) {\n",
+     "  async ['Page.swSetConsoleEnabled']({ enabled }) {\n"
+     "    return await this._pageTarget.swSetConsoleEnabled(enabled);\n"
+     "  }\n\n"
+     "  async ['Page.setInterceptFileChooserDialog']({ enabled }) {\n"),
+    ("chrome/juggler/content/protocol/BrowserHandler.js",
+     "  async ['Browser.setJavaScriptDisabled']({browserContextId, javaScriptDisabled}) {\n",
+     "  async ['Browser.swSetConsoleEnabled']({browserContextId, enabled}) {\n"
+     "    await this._targetRegistry.browserContextForId(browserContextId).applySetting('swConsole', enabled);\n"
+     "  }\n\n"
+     "  async ['Browser.setJavaScriptDisabled']({browserContextId, javaScriptDisabled}) {\n"),
+    ("chrome/juggler/content/protocol/Protocol.js",
+     "    'setJavaScriptDisabled': {\n",
+     "    'swSetConsoleEnabled': {\n"
+     "      params: {\n"
+     "        browserContextId: t.Optional(t.String),\n"
+     "        enabled: t.Boolean,\n"
+     "      }\n"
+     "    },\n"
+     "    'setJavaScriptDisabled': {\n"),
+    ("chrome/juggler/content/protocol/Protocol.js",
+     "    'setInterceptFileChooserDialog': {\n",
+     "    'swSetConsoleEnabled': {\n"
+     "      params: {\n"
+     "        enabled: t.Boolean,\n"
+     "      },\n"
+     "    },\n"
+     "    'setInterceptFileChooserDialog': {\n"),
+]
+
+# The copy is made at the first launch of each Firefox build (about half a second), in
+# stealthwright-<key>/ next to the browser's folder, inside the folder of its revision that
+# `playwright install` removes with it. The key covers the patches and the omni.ja they apply to.
+FIREFOX_HELPER = r"""
+var swJugglerPatches = JUGGLER_PATCHES_JSON;
+function swPatchJuggler(name, text) {
+  for (const [file, anchor, replacement] of swJugglerPatches) {
+    if (file !== name)
+      continue;
+    const found = text.split(anchor).length - 1;
+    if (found !== 1)
+      throw new Error(`stealthwright: a patch of Juggler finds its anchor ${found} times in ${name} (expected 1): this Firefox build is not supported`);
+    text = text.replace(anchor, () => replacement);
+  }
+  return text;
+}
+function swRewriteZip(buffer, edit, names) {
+  const zlib = require("zlib");
+  let end = buffer.length - 22;
+  while (end >= 0 && buffer.readUInt32LE(end) !== 0x06054b50)
+    end--;
+  if (end < 0)
+    throw new Error("stealthwright: omni.ja is not a zip archive");
+  const count = buffer.readUInt16LE(end + 10);
+  let position = buffer.readUInt32LE(end + 16);
+  const parts = [], central = [], missing = new Set(names);
+  let offset = 0;
+  for (let i = 0; i < count; i++) {
+    if (buffer.readUInt32LE(position) !== 0x02014b50)
+      throw new Error("stealthwright: bad central directory in omni.ja");
+    const flags = buffer.readUInt16LE(position + 8);
+    const method = buffer.readUInt16LE(position + 10);
+    const compressedSize = buffer.readUInt32LE(position + 20);
+    const nameLength = buffer.readUInt16LE(position + 28);
+    const headerLength = 46 + nameLength + buffer.readUInt16LE(position + 30) + buffer.readUInt16LE(position + 32);
+    const local = buffer.readUInt32LE(position + 42);
+    const name = buffer.toString("utf8", position + 46, position + 46 + nameLength);
+    const header = Buffer.from(buffer.subarray(position, position + headerLength));
+    const localNameLength = buffer.readUInt16LE(local + 26);
+    const dataStart = local + 30 + localNameLength + buffer.readUInt16LE(local + 28);
+    let chunks;
+    if (missing.has(name)) {
+      missing.delete(name);
+      let data = buffer.subarray(dataStart, dataStart + compressedSize);
+      if (method === 8)
+        data = zlib.inflateRawSync(data);
+      else if (method !== 0)
+        throw new Error(`stealthwright: ${name} has an unknown compression in omni.ja`);
+      const body = Buffer.from(edit(name, data.toString("utf8")), "utf8");
+      const crc = zlib.crc32(body) >>> 0;
+      const localHeader = Buffer.from(buffer.subarray(local, local + 30 + localNameLength));
+      localHeader.writeUInt16LE(flags & ~8, 6);
+      localHeader.writeUInt16LE(0, 8);
+      localHeader.writeUInt32LE(crc, 14);
+      localHeader.writeUInt32LE(body.length, 18);
+      localHeader.writeUInt32LE(body.length, 22);
+      localHeader.writeUInt16LE(0, 28);
+      header.writeUInt16LE(flags & ~8, 8);
+      header.writeUInt16LE(0, 10);
+      header.writeUInt32LE(crc, 16);
+      header.writeUInt32LE(body.length, 20);
+      header.writeUInt32LE(body.length, 24);
+      chunks = [localHeader, body];
+    } else {
+      if (flags & 8)
+        throw new Error(`stealthwright: ${name} has a data descriptor in omni.ja`);
+      chunks = [buffer.subarray(local, dataStart + compressedSize)];
+    }
+    header.writeUInt32LE(offset, 42);
+    for (const chunk of chunks) {
+      parts.push(chunk);
+      offset += chunk.length;
+    }
+    central.push(header);
+    position += headerLength;
+  }
+  if (missing.size)
+    throw new Error(`stealthwright: ${[...missing].join(", ")} not found in omni.ja: this Firefox build is not supported`);
+  const directory = Buffer.concat(central);
+  const record = Buffer.from(buffer.subarray(end, end + 22));
+  record.writeUInt16LE(count, 8);
+  record.writeUInt16LE(count, 10);
+  record.writeUInt32LE(directory.length, 12);
+  record.writeUInt32LE(offset, 16);
+  record.writeUInt16LE(0, 20);
+  return Buffer.concat([...parts, directory, record]);
+}
+function swPatchedFirefox(executable) {
+  const fs = require("fs"), path = require("path"), crypto = require("crypto");
+  const executableDir = path.dirname(executable);
+  const omni = [path.join(executableDir, "omni.ja"), path.join(executableDir, "..", "Resources", "omni.ja")].find((file) => fs.existsSync(file));
+  if (!omni)
+    throw new Error(`stealthwright: no omni.ja next to ${executable}`);
+  let root = executableDir;
+  for (let dir = executableDir; path.dirname(dir) !== dir; dir = path.dirname(dir)) {
+    if (/^firefox(-[a-z]+)?-\d+$/.test(path.basename(path.dirname(dir)))) {
+      root = dir;
+      break;
+    }
+  }
+  const stat = fs.statSync(omni);
+  const key = crypto.createHash("sha256").update(JSON.stringify([swJugglerPatches, root, stat.size, stat.mtimeMs])).digest("hex").slice(0, 12);
+  const parent = path.dirname(root);
+  const target = path.join(parent, "stealthwright-" + key);
+  const copied = path.join(target, path.relative(root, executable));
+  const marker = path.join(target, ".stealthwright");
+  if (fs.existsSync(marker))
+    return copied;
+  const patched = swRewriteZip(fs.readFileSync(omni), swPatchJuggler, [...new Set(swJugglerPatches.map(([file]) => file))]);
+  const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  const mirror = (from, to) => {
+    fs.mkdirSync(to, { recursive: true });
+    for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+      const source = path.join(from, entry.name), destination = path.join(to, entry.name);
+      if (entry.isDirectory())
+        mirror(source, destination);
+      else if (entry.isSymbolicLink())
+        fs.symlinkSync(fs.readlinkSync(source), destination);
+      else if (path.resolve(source) === path.resolve(omni))
+        fs.writeFileSync(destination, patched);
+      else {
+        try {
+          fs.linkSync(source, destination);
+        } catch {
+          fs.copyFileSync(source, destination);
+        }
+      }
+    }
+  };
+  try {
+    mirror(root, temp);
+    fs.writeFileSync(path.join(temp, ".stealthwright"), "");
+    fs.renameSync(temp, target);
+  } catch (error) {
+    fs.rmSync(temp, { recursive: true, force: true });
+    if (!fs.existsSync(marker))
+      throw error;
+  }
+  for (const name of fs.readdirSync(parent)) {
+    if (name.startsWith("stealthwright-") && name !== path.basename(target)) {
+      try {
+        fs.rmSync(path.join(parent, name), { recursive: true, force: true });
+      } catch {
+      }
+    }
+  }
+  return copied;
+}
+"""
+
+
+# WebKit: the browser is native code, no part of it is JavaScript to patch.
+# - Console: the Console domain (enabled by Playwright from the start) makes console calls about
+#   forty times slower, relative to plain JavaScript work. It is enabled only while a client listens
+#   to console messages or to page errors (which WebKit reports as console messages), on the page,
+#   its frames and its workers. Enabled later on a session, it replays the messages it kept: they
+#   come before its response and are dropped. A new session (another process after a navigation)
+#   keeps them, as Playwright does.
+# - navigator.webdriver: Playwright's WebKit always says true (the page is controlled by
+#   automation, in native code, and no command changes it). The bootstrap script, run in each new
+#   document before its scripts, puts a getter that says false: a bound function, which JavaScriptCore
+#   prints as native code with the name of its target ("function webdriver()"), with the name and
+#   length of the original getter. Unlike it, called on another object it says false too.
+# - Out of macOS, the user agent of Playwright's WebKit is the one of Safari on a Mac, while
+#   navigator.platform says Win32 (or Linux): with a Mac user agent, the platform says MacIntel.
+WEBKIT_HELPER = """\
+function swWkConsole(session, enabled, fresh) {
+  if (!!session._swConsole === enabled)
+    return Promise.resolve();
+  session._swConsole = enabled;
+  session._swConsoleReady = !!(enabled && fresh);
+  if (!enabled)
+    return session.send("Console.disable").catch(() => {
+    });
+  return session.send("Console.enable").then(() => {
+    session._swConsoleReady = session._swConsole;
+  }, () => {
+  });
+}
+var swWebdriverScript = "(() => { const prototype = globalThis.Navigator?.prototype; const descriptor = prototype && Object.getOwnPropertyDescriptor(prototype, 'webdriver'); if (!descriptor || !descriptor.get) return; const get = ({ webdriver() { return false; } }).webdriver.bind(null); Object.defineProperty(get, 'name', { value: 'get webdriver' }); Object.defineProperty(prototype, 'webdriver', { get, set: undefined, enumerable: descriptor.enumerable, configurable: descriptor.configurable }); })()";
+"""
 
 
 def js_string(text: str) -> str:
@@ -957,6 +1305,156 @@ def driver_patches(binding_name: str, controller_name: str) -> list[Patch]:
             FRAME_DISPATCHER,
             "params2.isFunction, parseArgument(params2.arg), params2);",
             'params2.isFunction, parseArgument(params2.arg), params2, params2.isolatedContext ? "utility" : "main");',
+        ),
+    ]
+    # setContent: Playwright learns that the document was opened from a console.debug() of the page,
+    # which never comes while the console is off. The document is written open instead, its
+    # lifecycle cleared, then closed: its load events can only come after.
+    patches.append(Patch(
+        "setContent without console",
+        FRAMES,
+        "          const tagPromise = new ManualPromise();\n"
+        "          this._page.frameManager._consoleMessageTags.set(tag, () => {\n"
+        "            this._onClearLifecycle();\n"
+        "            tagPromise.resolve();\n"
+        "          });\n"
+        "          progress2.setAllowConcurrentOrNestedRaces(true);\n"
+        "          const lifecyclePromise = progress2.race(tagPromise).then(() => this.waitForLoadState(progress2, waitUntil));\n"
+        "          const contentPromise = progress2.race(context.evaluate(({ html: html2, tag: tag2 }) => {\n"
+        "            document.open();\n"
+        "            console.debug(tag2);\n"
+        "            document.write(html2);\n"
+        "            document.close();\n"
+        "          }, { html, tag }));\n"
+        "          await Promise.all([contentPromise, lifecyclePromise]);\n"
+        "          progress2.setAllowConcurrentOrNestedRaces(false);\n",
+        "          await progress2.race(context.evaluate(({ html: html2 }) => {\n"
+        "            document.open();\n"
+        "            document.write(html2);\n"
+        "          }, { html }));\n"
+        "          this._onClearLifecycle();\n"
+        "          await progress2.race(context.evaluate(() => {\n"
+        "            document.close();\n"
+        "          }));\n"
+        "          await this.waitForLoadState(progress2, waitUntil);\n",
+    ))
+
+    # Firefox: patched Juggler (navigator.webdriver, console listener while a client listens).
+    patches += [
+        Patch("firefox juggler helper", FIREFOX, "var init_firefox = __esm({",
+              FIREFOX_HELPER.replace("JUGGLER_PATCHES_JSON", json.dumps(JUGGLER_PATCHES)) + "var init_firefox = __esm({"),
+        Patch(
+            "firefox patched executable",
+            FIREFOX,
+            "      connectToTransport(transport, options) {\n        return FFBrowser.connect(",
+            "      async _swPatchExecutable(executable) {\n"
+            "        return swPatchedFirefox(executable);\n"
+            "      }\n"
+            "      connectToTransport(transport, options) {\n        return FFBrowser.connect(",
+        ),
+        Patch(
+            "patched executable of the registry",
+            BROWSER_TYPE,
+            "          executable = registryExecutable.executablePathOrDie(this.attribution.playwright.options.sdkLanguage);\n",
+            "          executable = registryExecutable.executablePathOrDie(this.attribution.playwright.options.sdkLanguage);\n"
+            "          if (this._swPatchExecutable)\n"
+            "            executable = await this._swPatchExecutable(executable);\n",
+        ),
+        Patch(
+            "firefox console of a page",
+            FF_PAGE,
+            "      _reportAsNew(error) {\n",
+            "      async _swUpdateEventDomains() {\n"
+            '        const enabled = swWantsEvent(this._page, "console");\n'
+            "        if (enabled === !!this._swConsole)\n"
+            "          return;\n"
+            "        this._swConsole = enabled;\n"
+            '        await this._session.send("Page.swSetConsoleEnabled", { enabled });\n'
+            "      }\n"
+            "      _reportAsNew(error) {\n",
+        ),
+        Patch(
+            "firefox console of a context",
+            FF_BROWSER,
+            "      async initialize() {\n        assert(!this._ffPages().length);\n",
+            "      async _swUpdateContextEventDomains() {\n"
+            '        const enabled = swContextWants(this, "console");\n'
+            "        if (enabled === !!this._swConsole)\n"
+            "          return;\n"
+            "        this._swConsole = enabled;\n"
+            '        await this._browser.session.send("Browser.swSetConsoleEnabled", { browserContextId: this._browserContextId, enabled });\n'
+            "      }\n"
+            "      async initialize() {\n        assert(!this._ffPages().length);\n",
+        ),
+    ]
+    # WebKit: console while a client listens, navigator.webdriver, platform of the user agent.
+    patches += [
+        Patch("webkit helper", WK_PAGE, "var init_wkPage = __esm({", WEBKIT_HELPER + "var init_wkPage = __esm({"),
+        Patch(
+            "webkit console on new sessions",
+            WK_PAGE,
+            '        else\n          promises2.push(session.send("Console.enable"));\n',
+            "        else\n          promises2.push(swWkConsole(session, this._swWantsConsole(), true));\n",
+        ),
+        Patch(
+            "webkit console messages of the page",
+            WK_PAGE,
+            '          eventsHelper.addEventListener(this._session, "Console.messageAdded", (event) => this._onConsoleMessage(event)),\n'
+            '          eventsHelper.addEventListener(this._session, "Console.messageRepeatCountUpdated", (event) => this._onConsoleRepeatCountUpdated(event)),\n',
+            '          eventsHelper.addEventListener(this._session, "Console.messageAdded", ((session) => (event) => session._swConsoleReady && this._onConsoleMessage(event))(this._session)),\n'
+            '          eventsHelper.addEventListener(this._session, "Console.messageRepeatCountUpdated", ((session) => (event) => session._swConsoleReady && this._onConsoleRepeatCountUpdated(event))(this._session)),\n',
+        ),
+        Patch(
+            "webkit console of frame sessions",
+            WK_PAGE,
+            '          eventsHelper.addEventListener(this._session, "Console.messageAdded", (event) => this._page._onConsoleMessage(event)),\n'
+            '          eventsHelper.addEventListener(this._session, "Console.messageRepeatCountUpdated", (event) => this._page._onConsoleRepeatCountUpdated(event))\n'
+            "        ];\n"
+            '        await this._session.send("Console.enable");\n',
+            '          eventsHelper.addEventListener(this._session, "Console.messageAdded", (event) => this._session._swConsoleReady && this._page._onConsoleMessage(event)),\n'
+            '          eventsHelper.addEventListener(this._session, "Console.messageRepeatCountUpdated", (event) => this._session._swConsoleReady && this._page._onConsoleRepeatCountUpdated(event))\n'
+            "        ];\n"
+            "        await swWkConsole(this._session, this._page._swWantsConsole(), true);\n",
+        ),
+        Patch(
+            "webkit console switch",
+            WK_PAGE,
+            "      _calculateBootstrapScript() {\n        const scripts = [];\n",
+            "      _swWantsConsole() {\n"
+            '        return swWantsEvent(this._page, "console") || swWantsEvent(this._page, "pageError");\n'
+            "      }\n"
+            "      async _swUpdateEventDomains() {\n"
+            "        const enabled = this._swWantsConsole();\n"
+            "        const sessions = [this._session, this._provisionalPage?._session, ...[...this._targetIdToFrameSession.values()].map((frame) => frame._session)].filter(Boolean);\n"
+            '        const workers = swWantsEvent(this._page, "console");\n'
+            "        await Promise.all([\n"
+            "          ...sessions.map((session) => swWkConsole(session, enabled, false)),\n"
+            "          ...[...this._workers._workerSessions.values()].map((session) => swWkConsole(session, workers, false))\n"
+            "        ]);\n"
+            "      }\n"
+            "      _calculateBootstrapScript() {\n        const scripts = [];\n        scripts.push(swWebdriverScript);\n",
+        ),
+        Patch(
+            "webkit platform of the user agent",
+            WK_PAGE,
+            "        if (contextOptions.userAgent)\n"
+            '          promises2.push(session.send("Page.overrideUserAgent", { value: contextOptions.userAgent }));\n',
+            "        if (contextOptions.userAgent)\n"
+            '          promises2.push(session.send("Page.overrideUserAgent", { value: contextOptions.userAgent }));\n'
+            '        if (process.platform !== "darwin" && /\\(Macintosh;/.test(contextOptions.userAgent || ""))\n'
+            '          promises2.push(session.send("Page.overridePlatform", { value: "MacIntel" }));\n',
+        ),
+        Patch(
+            "webkit console of workers",
+            WK_WORKERS,
+            '            workerSession.on("Console.messageAdded", (event2) => this._onConsoleMessage(worker, event2));\n'
+            "            Promise.all([\n"
+            '              workerSession.send("Runtime.enable"),\n'
+            '              workerSession.send("Console.enable"),\n',
+            '            workerSession.on("Console.messageAdded", (event2) => workerSession._swConsoleReady && this._onConsoleMessage(worker, event2));\n'
+            "            Promise.all([\n"
+            '              workerSession.send("Runtime.enable"),\n'
+            '              swWkConsole(workerSession, swWantsEvent(this._page, "console"), true),\n',
         ),
     ]
     return patches

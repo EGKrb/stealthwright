@@ -647,6 +647,144 @@ def test_cache_range(context, echo):
         assert not session.get(gz, mode="fetch", headers={"Range": "bytes=0-9"}).from_cache  # encoded: not cut
 
 
+RANGED = bytes((i * 7 + i // 251) & 0xFF for i in range(3 * 1024 * 1024 + 500))
+
+
+@pytest.fixture
+def ranged():
+    """A file served by ranges (206, strong ETag; 304 to If-None-Match, 200 when If-Range does
+    not match), which logs the Range and conditional headers of each request."""
+    log = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            if self.path == "/":
+                body = b"<!DOCTYPE html><title>ranged</title>"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path != "/file":
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            log.append({k: v for k, v in self.headers.items() if k.lower() in ("range", "if-range", "if-none-match")})
+            common = [("ETag", '"r1"'), ("Cache-Control", "max-age=600"), ("Accept-Ranges", "bytes"),
+                      ("Content-Type", "application/octet-stream")]
+            if self.headers.get("If-None-Match") == '"r1"':
+                self.send_response(304)
+                for name, value in common:
+                    self.send_header(name, value)
+                self.end_headers()
+                return
+            found = re.match(r"bytes=(\d+)-(\d*)$", self.headers.get("Range") or "")
+            if found and self.headers.get("If-Range") in (None, '"r1"'):
+                start = int(found.group(1))
+                end = min(int(found.group(2)) if found.group(2) else len(RANGED) - 1, len(RANGED) - 1)
+                body = RANGED[start:end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(RANGED)}")
+            else:
+                body = RANGED
+                self.send_response(200)
+            for name, value in common:
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    def serve():
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+        return f"http://127.0.0.1:{server.server_address[1]}"
+
+    servers = []
+    yield serve, log
+    for server in servers:
+        server.shutdown()
+
+
+RANGE_STEPS = ["bytes=0-4095", "bytes=1048576-1050623", "bytes=0-4095", "bytes=100-8191", "bytes=0-1048999",
+               "bytes=1047000-1050000", "bytes=2000000-2000999"]
+
+
+@pytest.mark.parametrize("kind", ["blockfile", "simple"])
+def test_cache_partial_like_chrome(stealth, context, ranged, tmp_path, kind):
+    """206 responses kept in sparse entries in Chrome's format: the same sequence of ranges asks
+    the network for the same pieces (If-None-Match on a cached first piece, If-Range on a
+    missing one, the 1 MiB children of block files) as Chrome, the bodies are right, and Chrome
+    serves without a request what the session wrote."""
+    from stealthwright import chrome_cache as cc
+
+    serve, log = ranged
+    flags = [] if kind == "blockfile" else ["--enable-features=DiskCacheBackendExperiment:backend/simple"]
+    fetch = "([u, r]) => fetch(u, {headers: {Range: r}}).then(async r => [r.status, (await r.arrayBuffer()).byteLength])"
+
+    def chrome_run(profile, url, steps):
+        context = stealth.browser_type.launch_persistent_context(str(profile), channel=CHANNEL, headless=True,
+                                                                 args=flags)
+        page = context.pages[0] if context.pages else context.new_page()
+        page.goto(url + "/")
+        seen = []
+        for step in steps:
+            before = len(log)
+            assert page.evaluate(fetch, [url + "/file", step])[0] == 206
+            seen.append(log[before:])
+        context.close()
+        return seen
+
+    browser_url = serve()
+    browser = chrome_run(tmp_path / "chrome", browser_url, RANGE_STEPS)
+    session_url = serve()
+    directory = tmp_path / "session"
+    cc.open_cache(str(directory), kind)
+    seen = []
+    with swhttp.Session(context, cache=directory) as session:
+        for step in RANGE_STEPS:
+            before = len(log)
+            response = session.get(session_url + "/file", mode="fetch", referer=session_url + "/",
+                                   headers={"Range": step})
+            first, last = (int(n) for n in step[6:].split("-"))
+            assert response.status_code == 206 and response.content == RANGED[first:last + 1], step
+            assert response.headers["content-range"] == f"bytes {first}-{last}/{len(RANGED)}"
+            seen.append(log[before:])
+    assert seen == browser
+    if kind == "blockfile":
+        check_blockfile(directory)
+    # the browser reads what the session wrote: no request for the ranges it holds
+    profile = tmp_path / "shared"
+    stealth.browser_type.launch_persistent_context(str(profile), channel=CHANNEL, headless=True, args=flags).close()
+    shared = profile / "Default" / "Cache" / "Cache_Data"
+    shared_url = serve()
+    key = swhttp.HttpCache.key(shared_url + "/file", ("http://127.0.0.1",) * 2 + (False,))
+    with swhttp.Session(context, cache=swhttp.HttpCache(shared)) as session:
+        session.get(shared_url + "/file", mode="fetch", referer=shared_url + "/", headers={"Range": "bytes=0-4095"})
+        assert [o for o, _ in swhttp.HttpCache(shared).disk.sparse_ranges(key, touch=False)] == [0]
+    assert chrome_run(profile, shared_url, ["bytes=0-4095", "bytes=1000-2999"]) == [[], []]
+
+
+def test_cache_partial_in_memory(context, ranged):
+    """Without a disk, sparse entries stay in memory (exact ranges, as the simple cache)."""
+    serve, log = ranged
+    url = serve() + "/file"
+    with swhttp.Session(context) as session:
+        for step in ("bytes=10-1999", "bytes=10-1999", "bytes=5000-5999", "bytes=10-5999"):
+            first, last = (int(n) for n in step[6:].split("-"))
+            assert session.get(url, mode="fetch", headers={"Range": step}).content == RANGED[first:last + 1]
+        assert [entry.get("If-Range") or entry.get("If-None-Match") for entry in log] == \
+            [None, '"r1"', '"r1"', '"r1"']
+        assert [entry["Range"] for entry in log] == ["bytes=10-1999", "bytes=5000-5999", "bytes=10-1999",
+                                                     "bytes=2000-4999"]
+
+
 @pytest.mark.parametrize("kind", ["blockfile", "simple"])
 def test_disk_cache_use_on_read(tmp_path, kind):
     """Reading an entry counts as a use, as Chrome's: block files move it to the head of its
@@ -693,33 +831,77 @@ def test_disk_cache_use_on_read(tmp_path, kind):
         assert [op.lru("sizes", n) for n in (cc.NO_USE, cc.LOW_USE, cc.HIGH_USE)] == [0, 1, 1]
 
 
-@pytest.mark.parametrize("kind", ["blockfile", "simple"])
-def test_disk_cache_eviction(tmp_path, kind):
-    """With max_disk_bytes, the least recently used entries go once the disk holds more."""
+def test_disk_cache_eviction_blockfile(tmp_path):
+    """Chrome's eviction of block files (Eviction::TrimCacheV2): past max_disk_bytes, down to it
+    less 1 MiB, from the tail of the list of entries never used again; evicted entries keep
+    their record in the list of deleted entries, and come back with their counters when written
+    again; an old enough tail is taken first, from any list."""
     from stealthwright import chrome_cache as cc
 
-    cc.open_cache(str(tmp_path), kind)
-    cache = swhttp.HttpCache(tmp_path, max_disk_bytes=20000)
+    cc.open_cache(str(tmp_path), "blockfile")
+    cache = swhttp.HttpCache(tmp_path, max_disk_bytes=3 * 1024 * 1024)
     disk = cache.disk
-    keys = [f"1/0/_dk_http://a.test http://a.test http://a.test/{n}" for n in range(6)]
+    keys = [f"1/0/_dk_http://a.test http://a.test http://a.test/{n}" for n in range(8)]
 
     def put(key):
         entry = swhttp.CacheEntry(key, key.rsplit(" ", 1)[1], 200, "OK", [("Cache-Control", "max-age=60")], 2, {},
-                                  1.0, 2.0, content=b"x" * 4000)
+                                  1.0, 2.0, content=bytes(400_000))
         assert cache._save(entry)
 
-    for key in keys[:4]:
+    def record(key):
+        with disk._open(False) as op:
+            entry, _ = op.find(key.encode())
+            return entry
+
+    for key in keys[:7]:
         put(key)
-        time.sleep(0.02)  # file times apart (simple)
-    disk.get(keys[0])  # used again: no longer the oldest
-    time.sleep(0.02)
-    put(keys[4])  # over 20000 bytes: down to 18000, the oldest (1) out
-    assert set(disk.keys()) == {keys[0], *keys[2:5]}
-    time.sleep(0.02)
-    put(keys[5])  # then 2
-    assert set(disk.keys()) == {keys[0], *keys[3:6]} and disk.size <= 20000
-    if kind == "blockfile":
-        check_blockfile(tmp_path)
+    disk.get(keys[0])  # used once: the list of entries used again
+    put(keys[7])  # 3.2 MB: down to 2 MiB, from the oldest entries never used again
+    assert set(disk.keys()) == {keys[0], *keys[4:]}
+    assert all(record(key).state == cc.ENTRY_EVICTED and record(key).data_size[1] == 0 for key in keys[1:4])
+    assert check_blockfile(tmp_path) == 8
+    with disk._open(False) as op:
+        assert op.lru("sizes", cc.DELETED) == 3
+    put(keys[1])  # written again: its record back, as an entry used once
+    again = record(keys[1])
+    assert again.state == cc.ENTRY_NORMAL and again.refetch_count == 1 and again.reuse_count == 1
+    check_blockfile(tmp_path)
+    # an entry unused for over two weeks goes first, even from the list of entries used again
+    with disk._open(True) as op:
+        node = op.node(record(keys[0]).rankings_node)
+        node.last_used = cc.chrome_time(time.time() - 15 * 24 * 3600)
+    put(keys[2])  # 2.8 MB: no eviction yet
+    extra = "1/0/_dk_http://a.test http://a.test http://a.test/new"
+    put(extra)  # 3.2 MB: that list is taken, from its tail (0, then 1 and 2, written again later)
+    assert set(disk.keys()) == {*keys[4:], extra}
+    check_blockfile(tmp_path)
+
+
+def test_disk_cache_eviction_simple(tmp_path):
+    """Chrome's eviction of the simple cache (SimpleIndex): past max_disk_bytes less 5 %, the
+    entries of highest (seconds unused) x (size + 512) first, down to less 10 %."""
+    from stealthwright import chrome_cache as cc
+
+    cc.open_cache(str(tmp_path), "simple")
+    cache = swhttp.HttpCache(tmp_path, max_disk_bytes=100_000)
+    disk = cache.disk
+    keys = {name: f"1/0/_dk_http://a.test http://a.test http://a.test/{name}" for name in "abcd"}
+    sizes = {"a": 4000, "b": 30000, "c": 30000, "d": 30000}
+    ages = {"a": 1000, "b": 300, "c": 10}
+
+    def put(name):
+        key = keys[name]
+        entry = swhttp.CacheEntry(key, key.rsplit(" ", 1)[1], 200, "OK", [("Cache-Control", "max-age=60")], 2, {},
+                                  1.0, 2.0, content=os.urandom(sizes[name]))
+        assert cache._save(entry)
+
+    for name in "abc":
+        put(name)
+        when = time.time() - ages[name]
+        os.utime(disk._path(keys[name].encode()), (when, when))
+    assert disk.size < 95_000
+    put("d")  # over 95 000 bytes: b (younger than a, but much bigger) goes, and that is enough
+    assert set(disk.keys()) == {keys["a"], keys["c"], keys["d"]} and disk.size <= 90_000
 
 
 def test_disk_cache_certificates(context, echo_tls, tmp_path):

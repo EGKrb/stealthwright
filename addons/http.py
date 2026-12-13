@@ -387,6 +387,42 @@ def _header(headers: Mapping[str, Optional[str]], name: str) -> Optional[str]:
     return next((value for key, value in headers.items() if key.lower() == name), None)
 
 
+def _parse_byte_range(header: Optional[str], total: int) -> Optional[Tuple[int, int]]:
+    """The first and last byte of a single satisfiable "bytes=" range of total bytes."""
+    if not header:
+        return None
+    unit, _, spec = header.strip().partition("=")
+    if unit.strip().lower() != "bytes" or "," in spec:
+        return None
+    first, _, last = spec.strip().partition("-")
+    try:
+        if not first.strip():  # the last n bytes
+            count = int(last)
+            if count <= 0 or total == 0:
+                return None
+            return max(0, total - count), total - 1
+        start = int(first)
+        end = int(last) if last.strip() else total - 1
+    except ValueError:
+        return None
+    if start < 0 or start >= total or end < start:
+        return None
+    return start, min(end, total - 1)
+
+
+def _strong_validators(headers: Any) -> bool:
+    """HttpUtil::HasStrongValidators: a strong ETag, or a Last-Modified a minute before Date."""
+    etag = (_first(headers, "etag") or "").strip()
+    if etag and not etag[:2].lower() == "w/":
+        return True
+    modified, date = _http_date(_first(headers, "last-modified")), _http_date(_first(headers, "date"))
+    return modified is not None and date is not None and date - modified >= 60
+
+
+def _merge_pieces(pieces: List[Tuple[int, bytes]]) -> List[Tuple[int, bytes]]:
+    return chrome_cache._merge_ranges(pieces)
+
+
 class CacheEntry:
     """A stored response, with what the freshness computation needs (RFC 9111 4.2)."""
 
@@ -408,6 +444,10 @@ class CacheEntry:
         self.on_disk = stored is not None
         self.remote: Tuple[str, int] = stored.remote if stored is not None else ("", 0)
         # The certificate chain and connection status (net::SSLConnectionStatus) of the response.
+        # A sparse entry (206 responses): the data there, as (offset, data); with block files,
+        # what the cache serves in one piece stops at each child of 1 MiB.
+        self.sparse: Optional[List[Tuple[int, bytes]]] = None
+        self.sparse_split: Optional[int] = None
         self.certificates: List[bytes] = list(stored.certificates) if stored is not None else []
         self.cert_status = stored.cert_status if stored is not None else 0
         self.connection_status = stored.connection_status if stored is not None else 0
@@ -447,8 +487,9 @@ class CacheEntry:
         Content-Length follows the body), which Chrome serves as such."""
         headers = [(name, value) for name, value in self.headers.multi_items()
                    if name.lower() not in ("content-encoding", "set-cookie")]
-        headers = [(name, str(len(self.content)) if name.lower() == "content-length" else value)
-                   for name, value in headers]
+        if self.sparse is None:  # a sparse entry keeps the whole length (PartialData::FixContentLength)
+            headers = [(name, str(len(self.content)) if name.lower() == "content-length" else value)
+                       for name, value in headers]
         vary = None
         if self.vary:
             vary = chrome_cache.vary_digest(list(self.vary), self.vary)
@@ -460,7 +501,55 @@ class CacheEntry:
 
     @property
     def size(self) -> int:
-        return len(self.content) + 64 * len(self.headers)
+        data = sum(len(piece) for _, piece in self.sparse) if self.sparse is not None else len(self.content)
+        return data + 64 * len(self.headers)
+
+    def total_length(self) -> Optional[int]:
+        """The length of the whole resource: that of a complete body, or of a 206's Content-Range."""
+        if self.sparse is None:
+            return len(self.content)
+        found = re.match(r"\s*bytes\s+\d+-\d+/(\d+)", _first(self.headers, "content-range") or "")
+        if found:
+            return int(found.group(1))
+        length = _first(self.headers, "content-length")
+        return int(length) if length and length.isdigit() else None
+
+    def if_range(self) -> Optional[str]:
+        return _first(self.headers, "etag") or _first(self.headers, "last-modified")
+
+    def segments(self, header: Optional[str]) -> Optional[Tuple[int, int, List[Tuple[int, int, Optional[bytes]]], bool]]:
+        """For a sparse entry, the requested range cut as Chrome's PartialData goes through it:
+        (first, last, [(start, end, cached data or None)], whether one cached piece holds it all)."""
+        total = self.total_length()
+        if self.sparse is None or total is None:
+            return None
+        span = _parse_byte_range(header, total)
+        if span is None:
+            return None
+        first, last = span
+        pieces = []
+        for offset, data in self.sparse:
+            start = offset
+            while start < offset + len(data):
+                stop = offset + len(data)
+                if self.sparse_split:
+                    stop = min(stop, (start // self.sparse_split + 1) * self.sparse_split)
+                pieces.append((start, stop, data[start - offset:stop - offset]))
+                start = stop
+        whole = any(start <= first and last < stop for start, stop, _ in pieces)
+        segments: List[Tuple[int, int, Optional[bytes]]] = []
+        position = first
+        while position <= last:
+            piece = next(((start, stop, data) for start, stop, data in pieces if start <= position < stop), None)
+            if piece is not None:
+                end = min(last, piece[1] - 1)
+                segments.append((position, end, piece[2][position - piece[0]:end - piece[0] + 1]))
+            else:
+                following = min((start for start, _, _ in pieces if start > position), default=last + 1)
+                end = min(last, following - 1)
+                segments.append((position, end, None))
+            position = end + 1
+        return first, last, segments, whole
 
     def _directives(self) -> Dict[str, Optional[str]]:
         return _directives(self.headers.get_list("cache-control"))
@@ -517,26 +606,9 @@ class CacheEntry:
         it can be served from it: a complete 200 without Content-Encoding (a range counts the
         bytes as sent, and the body is kept decoded)."""
         encoding = (_first(self.headers, "content-encoding") or "identity").strip().lower()
-        if not header or self.status_code != 200 or encoding != "identity":
+        if not header or self.status_code != 200 or encoding != "identity" or self.sparse is not None:
             return None
-        unit, _, spec = header.strip().partition("=")
-        if unit.strip().lower() != "bytes" or "," in spec:
-            return None
-        first, _, last = spec.strip().partition("-")
-        total = len(self.content)
-        try:
-            if not first.strip():  # the last n bytes
-                count = int(last)
-                if count <= 0 or total == 0:
-                    return None
-                return max(0, total - count), total - 1
-            start = int(first)
-            end = int(last) if last.strip() else total - 1
-        except ValueError:
-            return None
-        if start < 0 or start >= total or end < start:
-            return None
-        return start, min(end, total - 1)
+        return _parse_byte_range(header, len(self.content))
 
     def response(self) -> Any:
         """The stored response, as a curl_cffi Response."""
@@ -616,8 +688,8 @@ class HttpCache:
             return False
         try:
             self.disk.put(entry.to_stored())
-            if self.max_disk_bytes is not None and self.disk.size > self.max_disk_bytes:
-                self.disk.trim(self.max_disk_bytes * 9 // 10)
+            if self.max_disk_bytes is not None:
+                self.disk.evict(self.max_disk_bytes)
         except OSError:
             return False
         entry.on_disk = True
@@ -659,8 +731,95 @@ class HttpCache:
             if self.disk is None:
                 return None
             stored = self.disk.get(key)
-        entry = CacheEntry.from_stored(stored) if stored is not None else None
+            entry = CacheEntry.from_stored(stored) if stored is not None else None
+            if entry is not None and stored.status == 206:
+                entry.sparse = self.disk.sparse_ranges(key)
+                entry.sparse_split = chrome_cache.SPARSE_CHILD_SIZE if self.disk.format == "blockfile" else None
         return entry if entry is not None and entry.matches(request_headers) else None
+
+    def store_partial(self, url: str, request_headers: Mapping[str, Optional[str]], response: Any,
+                      request_time: float, partition: Optional[Tuple[str, str, bool]] = None) -> Optional[CacheEntry]:
+        """Keep a 206 in the sparse entry of its URL, as Chrome (PartialData): with a
+        Content-Range of known length, the body of that length, strong validators, and not
+        encoded; another response (other validators) replaces the entry."""
+        headers = response.headers
+        if "no-store" in _directives(headers.get_list("cache-control")) or \
+                "no-store" in _directives([_header(request_headers, "cache-control")]):
+            return None
+        found = re.match(r"\s*bytes\s+(\d+)-(\d+)/(\d+)\s*$", headers.get("content-range") or "")
+        content = response.content or b""
+        if not found or (headers.get("content-encoding") or "identity").strip().lower() != "identity":
+            return None
+        start, end, total = (int(group) for group in found.groups())
+        if total <= 0 or end < start or end >= total or len(content) != end - start + 1 or \
+                not _strong_validators(headers):
+            return None
+        vary_names = [name.strip().lower() for value in headers.get_list("vary") for name in (value or "").split(",")
+                      if name.strip()]
+        if "*" in vary_names or "range" in vary_names:
+            return None
+        key = self.key(url, partition)
+        entry = CacheEntry.from_response(key, response, {name: _header(request_headers, name) for name in vary_names},
+                                         request_time, time.time())
+        entry.headers = curl_requests.Headers([(k, str(total) if k.lower() == "content-length" else v)
+                                               for k, v in entry.headers.multi_items()] +
+                                              ([] if "content-length" in headers else [("Content-Length", str(total))]))
+        entry.content, entry.sparse = b"", [(start, content)]
+
+        def same(old: Optional[CacheEntry]) -> bool:
+            return old is not None and old.sparse is not None and old.if_range() == entry.if_range() and \
+                old.total_length() == total
+
+        with self._lock:
+            if self.disk is not None and self.disk.writable():
+                try:
+                    stored = self.disk.get(key, touch=False)
+                    old = CacheEntry.from_stored(stored) if stored is not None and stored.status == 206 else None
+                    if old is not None:
+                        old.sparse = []
+                    if stored is not None and not same(old):
+                        self.disk.delete(key)  # another resource: the entry starts again
+                    self.disk.put_sparse(entry.to_stored(), start, content)  # an entry kept keeps its headers
+                    if self.max_disk_bytes is not None:
+                        self.disk.evict(self.max_disk_bytes)
+                    self._entries.pop(key, None)
+                    entry.on_disk = True
+                    return entry
+                except OSError:
+                    pass
+            variants = self._entries.get(key, [])
+            old = variants[0] if variants else None
+            if same(old):
+                old.sparse = _merge_pieces(old.sparse + entry.sparse)  # type: ignore[operator]
+                return old
+            self._entries[key] = [entry]
+            while self.size_in_memory > self.max_bytes and len(self._entries) > 1:
+                self._entries.popitem(last=False)
+        return entry
+
+    def freshen_partial(self, entry: CacheEntry, not_modified: Any, request_time: float) -> None:
+        """A 304 to a range of a sparse entry: its headers updated, its data kept."""
+        with self._lock:
+            updated = {name.lower() for name, _ in not_modified.headers.multi_items()} - NOT_UPDATED
+            merged = [(k, v) for k, v in entry.headers.multi_items() if k.lower() not in updated]
+            merged += [(k, v) for k, v in not_modified.headers.multi_items() if k.lower() in updated]
+            entry.headers = curl_requests.Headers(merged)
+            entry.request_time, entry.response_time = request_time, time.time()
+            if entry.on_disk and self.disk is not None and self.disk.writable():
+                with suppress(OSError):
+                    self.disk.put_headers(entry.to_stored())
+
+    @staticmethod
+    def serve_partial(entry: CacheEntry, first: int, last: int, body: bytes) -> Any:
+        """A 206 of the stored headers for first-last (HttpResponseHeaders::UpdateWithNewRange)."""
+        response = entry.response()
+        total = entry.total_length()
+        headers = [(k, v) for k, v in response.headers.multi_items() if k.lower() not in ("content-length", "content-range")]
+        headers += [("Content-Range", f"bytes {first}-{last}/{total}"), ("Content-Length", str(last - first + 1))]
+        response.headers = curl_requests.Headers(headers)
+        response.status_code, response.reason = 206, "Partial Content"
+        response.content = body
+        return response
 
     def store(self, url: str, request_headers: Mapping[str, Optional[str]], response: Any,
               request_time: float, response_time: Optional[float] = None,
@@ -1247,8 +1406,9 @@ class _Base:
                 headers.update({k: v for k, v in added.items() if v is not None})
             elif values.get(name) is not None:
                 headers[name] = values[name]  # type: ignore[assignment]
-        for name in [name for name in headers if name.lower() == "range"]:
-            headers[name] = headers.pop(name)  # last, where Chrome's cache puts it back
+        for wanted in ("range", "if-range"):  # last, where Chrome's cache puts them back
+            for name in [name for name in headers if name.lower() == wanted]:
+                headers[name] = headers.pop(name)
         if content_type == SUPPRESS:
             headers["Content-Type"] = None  # type: ignore[assignment]  # "Content-Type:" takes curl's away
         return headers
@@ -1300,6 +1460,8 @@ class _Base:
         if entry is None:
             return None, None, False
         byte_range = _header(headers, "range")
+        if entry.sparse is not None:  # a range of a sparse entry: _partial goes through it
+            return (entry, None, False) if entry.segments(byte_range) is not None else (None, None, False)
         if byte_range is not None:  # served from a complete entry, fresh, as Chrome (PartialData)
             usable = policy == "force-cache" or (policy == "default" and entry.fresh())
             return (entry, None, False) if usable and entry.byte_range(byte_range) else (None, None, False)
@@ -1309,6 +1471,62 @@ class _Base:
             return entry, entry.validators(), True
         validators = entry.validators()
         return (entry, validators, False) if validators else (None, None, False)
+
+    def _range_headers(self, method: str, url: str, mode: str, referer: Optional[str], content_type: Optional[str],
+                       headers: Optional[Mapping[str, str]], cookies: Optional[str], site: Optional[str], cache: str) -> Any:
+        """The request headers for one piece of a range: the caller's, its Range replaced."""
+        base = {k: v for k, v in (headers or {}).items() if k.lower() not in ("range", "if-range")}
+
+        def make(extra: Mapping[str, str], conditional: Optional[Mapping[str, str]]) -> Dict[str, str]:
+            return self._headers(method, url, mode, referer, content_type, {**base, **extra}, cookies, site, cache,
+                                 conditional)
+        return make
+
+    def _partial(self, entry: CacheEntry, byte_range: Optional[str], policy: str, make_headers: Any) -> Any:
+        """A range of a sparse entry, as Chrome's PartialData goes through it. A generator: it
+        yields the headers of each request to send and is sent the response (Alt-Svc and cache
+        done); it returns the response. All cached in one piece and fresh: served. Else, the
+        first piece is validated (If-None-Match / If-Modified-Since with its Range when cached,
+        If-Range when not), then the pieces not cached are asked with If-Range and the others
+        read. A validation answered with a 206 restarts the whole range unconditionally, and a
+        200 (If-Range not met) is the answer."""
+        assert self.cache is not None
+        found = entry.segments(byte_range)
+        assert found is not None
+        first, last, segments, whole = found
+        if whole and (policy == "force-cache" or (policy == "default" and entry.fresh())):
+            response = self.cache.serve_partial(entry, first, last, segments[0][2] or b"")
+            return response
+        validated, network, parts = False, False, []
+        for start, end, data in segments:
+            if data is not None and validated:
+                parts.append(data)
+                continue
+            extra = {"Range": f"bytes={start}-{end}"}
+            conditional = None
+            if data is not None:
+                conditional = entry.validators()
+            else:
+                extra["If-Range"] = entry.if_range() or ""
+            response = yield make_headers(extra, conditional)
+            network = True
+            if data is not None and response.status_code == 304:
+                self.cache.freshen_partial(entry, response, time.time())
+                validated = True
+                parts.append(data)
+                continue
+            got = re.match(r"\s*bytes\s+(\d+)-", response.headers.get("content-range") or "")
+            if response.status_code == 206 and data is None and got and int(got.group(1)) == start:
+                validated = True
+                parts.append(response.content[:end - start + 1])
+                continue
+            if response.status_code == 206 and data is not None:  # not validated: the whole range again
+                response = yield make_headers({"Range": byte_range or ""}, None)
+            return response
+        response = self.cache.serve_partial(entry, first, last, b"".join(parts))
+        response.from_cache = not network
+        response.revalidated = network
+        return response
 
     def _route(self, url: str, options: Mapping[str, Any]) -> str:
         """"tcp", "probe" (h3 announced, QUIC unconfirmed) or "h3" (QUIC worked)."""
@@ -1364,7 +1582,10 @@ class _Base:
             return self.cache.freshen(entry, response, request_time)
         if method == "GET":
             if policy != "no-store" and not options.get("stream") and not options.get("content_callback"):
-                self.cache.store(url, headers, response, request_time, partition=partition)
+                if response.status_code == 206:
+                    self.cache.store_partial(url, headers, response, request_time, partition=partition)
+                else:
+                    self.cache.store(url, headers, response, request_time, partition=partition)
         elif method not in SAFE_METHODS and response.status_code < 400:
             self.cache.invalidate(url, response, partition)
         return response
@@ -1653,7 +1874,21 @@ class Session(_Base):
             request_headers = self._headers(method, url, mode, referer, content_type, headers, cookies, site, cache)
             partition = cache_partition(url, mode, referer)
             entry, conditional, background = self._lookup(method, url, request_headers, policy, options, partition)
-            if entry is not None and (conditional is None or background):
+            if entry is not None and entry.sparse is not None:
+                steps = self._partial(entry, _header(request_headers, "range"), policy, self._range_headers(
+                    method, url, mode, referer, content_type, headers, cookies, site, cache))
+                try:
+                    wanted = next(steps)
+                    while True:
+                        request_time = time.time()
+                        response, h3 = self._send(method, url, wanted, options)
+                        self._store(url, response)
+                        response = self._finish(method, url, wanted, response, None, request_time, h3, policy, options,
+                                                partition)
+                        wanted = steps.send(response)
+                except StopIteration as done:
+                    response = done.value
+            elif entry is not None and (conditional is None or background):
                 response = self.cache.serve(entry, _header(request_headers, "range"))  # type: ignore[union-attr]
                 if background:  # stale-while-revalidate: served now, revalidated behind
                     response.stale = True
@@ -1951,7 +2186,21 @@ class AsyncSession(_Base):
             request_headers = self._headers(method, url, mode, referer, content_type, headers, cookies, site, cache)
             partition = cache_partition(url, mode, referer)
             entry, conditional, background = self._lookup(method, url, request_headers, policy, options, partition)
-            if entry is not None and (conditional is None or background):
+            if entry is not None and entry.sparse is not None:
+                steps = self._partial(entry, _header(request_headers, "range"), policy, self._range_headers(
+                    method, url, mode, referer, content_type, headers, cookies, site, cache))
+                try:
+                    wanted = next(steps)
+                    while True:
+                        request_time = time.time()
+                        response, h3 = await self._send(method, url, wanted, options)
+                        await self._store(url, response)
+                        response = self._finish(method, url, wanted, response, None, request_time, h3, policy, options,
+                                                partition)
+                        wanted = steps.send(response)
+                except StopIteration as done:
+                    response = done.value
+            elif entry is not None and (conditional is None or background):
                 response = self.cache.serve(entry, _header(request_headers, "range"))  # type: ignore[union-attr]
                 if background:
                     response.stale = True
