@@ -389,5 +389,6 @@ def test_no_default_viewport_headless(other):
     finally:
         context.close()
     assert size[:2] != [1280, 720]
-    # A real browser's content is smaller than its screen.
-    assert size[0] <= size[2] and size[1] < size[3]
+    # The content never exceeds the screen; on most engines it is smaller (the window chrome),
+    # but headless WebKit on Linux fills a 1024x768 screen.
+    assert 0 < size[0] <= size[2] and 0 < size[1] <= size[3]

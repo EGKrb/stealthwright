@@ -322,7 +322,9 @@ promesse renvoyée se résout normalement.
   sous Windows ; Firefox et WebKit prennent la fenêtre par défaut de leur moteur, par exemple
   1280×683 sur un écran 1366×768 et 1136×548 sur 1920×1080), et les captures d'écran aussi (barres de
   défilement exclues). Un viewport de 1280×720 sur un écran de même taille est justement ce que les
-  détecteurs repèrent ; passer `viewport=` pour une autre taille.
+  détecteurs repèrent ; passer `viewport=` pour une autre taille. (WebKit en headless sous Linux
+  remplit un écran 1024×768 : la fenêtre égale l'écran, moins marqué que 1280×720 mais sans contrôle
+  de la taille de l'écran côté WebKit.)
 - Sans Google Chrome installé (ou avec `channel="chromium"`), le Chromium de Playwright n'a pas la
   marque « Google Chrome » ni Widevine : rebrowser-bot-detector le signale (`useragent`). Installer
   Chrome (`stealthwright install chrome`).
