@@ -30,6 +30,7 @@ pip install dist/stealthwright-1.66.0-py3-none-win_amd64.whl
 pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[fingerprint]"  # avec stealthwright.fingerprint
 pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[http]"         # avec stealthwright.http (curl_cffi, brotli, zstandard)
 pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[ipinfo]"       # avec stealthwright.ipinfo (requests, cachetools, aiohttp)
+pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[geoip2]"       # avec stealthwright.geoip2 (requests, aiohttp, maxminddb)
 stealthwright install chrome                          # ou: chromium
 ```
 
@@ -122,7 +123,7 @@ browser = p.chromium.launch(**fingerprint.launch_options(fp, proxy={"server": "h
 | Écran, rapport de pixels, zone de travail | headless : tirés (`Screen(...)` pour les borner). Fenêtré : l'écran réel, que Chrome ne laisse pas émuler (`Emulation.addScreen` n'existe qu'en headless, et `setDeviceMetricsOverride` donnerait un écran sans barre des tâches) | `--screen-info` (headless) |
 | Fenêtre | tirée, dans la zone de travail de l'écran | `--window-position`, `--window-size` (avec `no_viewport=True` en fenêtré, les pages la suivent) |
 | Langues | de la machine, de l'IP du proxy, ou `locale="de-DE"` (complétée comme Chrome : `de-DE, de, en-US, en`) | `--lang`, `--accept-lang` : `navigator.language(s)`, `Intl`, `Accept-Language`, workers compris |
-| Fuseau horaire | de la machine, de l'IP du proxy (`fingerprint.locate()` interroge ipapi.co puis ipinfo.io à travers le proxy, ou l'API d'IPinfo avec un jeton : voir plus bas), ou `timezone="Europe/Berlin"` | `Emulation.setTimezoneOverride` dans chaque contexte sans `timezone_id` : pages, iframes, workers, service workers, shared workers |
+| Fuseau horaire | de la machine, de l'IP du proxy (`fingerprint.locate()` interroge ipapi.co puis ipinfo.io à travers le proxy, ou l'API d'IPinfo ou le service web de MaxMind avec un jeton ou un compte : voir plus bas), ou `timezone="Europe/Berlin"` | `Emulation.setTimezoneOverride` dans chaque contexte sans `timezone_id` : pages, iframes, workers, service workers, shared workers |
 | Nombre de cœurs | tiré | `Emulation.setHardwareConcurrencyOverride`, avant le premier script des pages, iframes, popups et de tous les workers |
 
 Les cœurs et le fuseau passent au driver par `--stealthwright-hardware-concurrency=N` et
@@ -146,6 +147,16 @@ de son côté, comme Chrome) : sans navigateur, plus rapide, et sans les limites
 Le pays donne les langues, l'API le fuseau. `stealthwright.ipinfo` est la bibliothèque d'IPinfo
 entière (`getHandler`, `Handler`, `AsyncHandler`, `HandlerLite`...), utilisable aussi directement ;
 elle demande l'extra `ipinfo`.
+
+**Localisation par MaxMind.** Avec un compte MaxMind (`locate(proxy, maxmind=(account_id,
+"license_key"))`, `generate(proxy=..., maxmind=(...))`, ou les variables `MAXMIND_ACCOUNT_ID` et
+`MAXMIND_LICENSE_KEY`), `locate()` interroge de la même façon le service web de MaxMind (point
+d'accès City, adresse `me`) avec sa bibliothèque officielle, `stealthwright.geoip2`, à travers le
+proxy. Par défaut c'est le service GeoLite, gratuit (`geolite.info`) ; `maxmind_host="geoip.maxmind.com"`
+(ou `MAXMIND_HOST`) choisit le service GeoIP2 payant. Un jeton ou un compte passé en argument passe
+avant ceux de l'environnement, et IPinfo avant MaxMind. `stealthwright.geoip2` est la bibliothèque
+GeoIP2 entière, utilisable aussi directement : `webservice.Client` / `AsyncClient`, et
+`database.Reader` pour une base locale GeoLite2 / GeoIP2 (`.mmdb`) ; elle demande l'extra `geoip2`.
 
 ## Requêtes HTTP du navigateur (curl_cffi)
 
@@ -381,7 +392,7 @@ promesse renvoyée se résout normalement.
 
 ```sh
 uv venv .venv-test
-uv pip install --python .venv-test pytest pytest-timeout playwright==1.66.0 apify_fingerprint_datapoints curl_cffi "requests[socks]" cachetools aiohttp dist/stealthwright-*.whl
+uv pip install --python .venv-test pytest pytest-timeout playwright==1.66.0 apify_fingerprint_datapoints curl_cffi "requests[socks]" cachetools aiohttp maxminddb dist/stealthwright-*.whl
 .venv-test/Scripts/python -m pytest          # STEALTHWRIGHT_TEST_HEADED=1 pour voir le navigateur
 ```
 
@@ -463,6 +474,15 @@ l'API : la requête passe par le proxy avec ses identifiants, porte le jeton (pa
 `IPINFO_TOKEN`), et aucun navigateur n'est lancé ; ainsi que la conversion d'un proxy de `launch()`
 pour requests. Avec `STEALTHWRIGHT_TEST_NETWORK=1` et `IPINFO_TOKEN`, une vraie recherche.
 
+`tests/test_geoip2.py` vérifie que `stealthwright.geoip2` est bien la bibliothèque de MaxMind (version,
+licence, modules qui s'importent entre eux dans `stealthwright` et non depuis un `geoip2` installé),
+puis `locate()` avec un compte sur un serveur local qui joue le proxy et le service web : chemin
+`/geoip/v2.1/city/me`, identifiants du compte et du proxy, hôte GeoLite ou GeoIP2 (paramètre ou
+variables d'environnement), aucun navigateur lancé. Il vérifie aussi l'ordre IPinfo / MaxMind, et
+qu'en HTTPS, comme en vrai, le client ouvre un tunnel `CONNECT` vers `geolite.info:443` par le proxy,
+avec ses identifiants. Avec `STEALTHWRIGHT_TEST_NETWORK=1`, `MAXMIND_ACCOUNT_ID` et
+`MAXMIND_LICENSE_KEY`, une vraie recherche.
+
 `tests/test_http.py` vérifie, sur un serveur local, les en-têtes d'une `Session` : les mêmes que
 ceux du navigateur, dans l'ordre de Chrome (navigation, `fetch` POST, en-têtes ajoutés), en HTTP/1.1
 sans proposition `h2c`. Il vérifie aussi le `Content-Type` des corps, les cookies partagés avec le
@@ -520,4 +540,7 @@ recopié. La roue contient aussi le générateur d'empreintes de browserforge (A
 modification dans `vendor/browserforge` (voir `VENDORED.md`) ; sa licence est recopiée dans la roue.
 De même pour la bibliothèque Python d'IPinfo (Apache-2.0, IPinfo), copiée sans modification dans
 `vendor/ipinfo` (version 5.6.0, voir `VENDORED.md`) et livrée en `stealthwright.ipinfo` ; ses
-dépendances (requests, cachetools, aiohttp) viennent de l'extra `ipinfo`.
+dépendances (requests, cachetools, aiohttp) viennent de l'extra `ipinfo`. Et pour la bibliothèque
+Python GeoIP2 de MaxMind (Apache-2.0, MaxMind), copiée sans modification dans `vendor/geoip2`
+(version 5.4.0, voir `VENDORED.md`) et livrée en `stealthwright.geoip2` ; ses dépendances (requests,
+aiohttp, maxminddb) viennent de l'extra `geoip2`.

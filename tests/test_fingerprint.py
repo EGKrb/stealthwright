@@ -112,6 +112,7 @@ def test_generate_with_proxy_takes_its_location(monkeypatch):
     def locate(proxy, **kwargs):
         seen["proxy"] = proxy
         seen["token"] = kwargs.get("token")
+        seen["maxmind"] = kwargs.get("maxmind"), kwargs.get("maxmind_host")
         return fingerprint.Location(ip="203.0.113.7", country="JP", timezone="Asia/Tokyo", languages=["ja-JP", "ja", "en-US", "en"])
 
     monkeypatch.setattr(fingerprint, "locate", locate)
@@ -119,7 +120,9 @@ def test_generate_with_proxy_takes_its_location(monkeypatch):
     assert seen["proxy"] == "http://proxy.test:8080" and seen["token"] is None
     assert fp.timezone == "Asia/Tokyo" and fp.navigator.languages == ["ja-JP", "ja", "en-US", "en"]
     fingerprint.generate(proxy="http://proxy.test:8080", ipinfo_token="tok", channel=CHANNEL)
-    assert seen["token"] == "tok"
+    assert seen["token"] == "tok" and seen["maxmind"] == (None, None)
+    fingerprint.generate(proxy="http://proxy.test:8080", maxmind=(42, "key"), maxmind_host="geoip.maxmind.com", channel=CHANNEL)
+    assert seen["maxmind"] == ((42, "key"), "geoip.maxmind.com")
     fp = fingerprint.generate(proxy="http://proxy.test:8080", locale="it-IT", timezone="Europe/Rome", channel=CHANNEL)
     assert fp.timezone == "Europe/Rome" and fp.navigator.language == "it-IT"
 

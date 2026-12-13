@@ -540,20 +540,57 @@ def _locate_ipinfo(proxy: Optional[Dict[str, str]], token: str, timeout: float) 
                     languages=chrome_languages(primary) if primary else [])
 
 
+def _locate_maxmind(proxy: Optional[Dict[str, str]], maxmind: Tuple[Union[int, str], str], host: str,
+                    timeout: float) -> Location:
+    """locate() with MaxMind's GeoIP2 or GeoLite web service (stealthwright.geoip2), through the
+    proxy: its City endpoint, for the "me" address."""
+    try:
+        from .geoip2.webservice import Client
+    except ImportError as error:
+        raise ImportError("locate(maxmind=...) needs MaxMind's library: pip install stealthwright[geoip2]") from error
+    account_id, license_key = maxmind
+    with Client(int(account_id), license_key, host=host, timeout=timeout,
+                proxy=_requests_proxy(proxy) if proxy else None) as client:
+        city = client.city()
+    if not city.location.time_zone:
+        raise RuntimeError(f"IP lookup failed: {host}: no time zone for {city.traits.ip_address}")
+    country = city.country.iso_code
+    primary = COUNTRY_LANGUAGES.get(country or "")
+    return Location(ip=str(city.traits.ip_address) if city.traits.ip_address else None, country=country,
+                    timezone=city.location.time_zone, languages=chrome_languages(primary) if primary else [])
+
+
+def _maxmind_from_environment() -> Optional[Tuple[str, str]]:
+    account_id, license_key = os.environ.get("MAXMIND_ACCOUNT_ID"), os.environ.get("MAXMIND_LICENSE_KEY")
+    return (account_id, license_key) if account_id and license_key else None
+
+
 def locate(proxy: Union[str, Dict[str, str], None] = None, *, channel: Optional[str] = None,
-           executable_path: Optional[str] = None, timeout: float = 20, token: Optional[str] = None) -> Location:
+           executable_path: Optional[str] = None, timeout: float = 20, token: Optional[str] = None,
+           maxmind: Optional[Tuple[Union[int, str], str]] = None, maxmind_host: Optional[str] = None) -> Location:
     """Where the browser's IP address is, through proxy (a launch() proxy, or "http://host:port").
 
     With an IPinfo token (token, or the IPINFO_TOKEN environment variable), asks IPinfo's API with
-    its library (the ipinfo extra), over the same proxy: no browser is launched. Without one, asks
-    ipapi.co, then ipinfo.io, from a browser launched like the one to come. Either way the lookup
-    sees the IP the sites will see.
+    its library (the ipinfo extra), over the same proxy: no browser is launched. With a MaxMind
+    account (maxmind=(account_id, license_key), or the MAXMIND_ACCOUNT_ID and MAXMIND_LICENSE_KEY
+    environment variables), asks MaxMind's web service the same way with its library (the geoip2
+    extra): the free GeoLite one by default, maxmind_host="geoip.maxmind.com" (or MAXMIND_HOST) for
+    the paid GeoIP2 one. A token or account given as argument comes before one of the environment,
+    and IPinfo before MaxMind. Without any, asks ipapi.co, then ipinfo.io, from a browser launched
+    like the one to come. Either way the lookup sees the IP the sites will see.
     """
     if isinstance(proxy, str):
         proxy = {"server": proxy}
-    token = token or os.environ.get("IPINFO_TOKEN")
+    host = maxmind_host or os.environ.get("MAXMIND_HOST") or "geolite.info"
     if token:
         return _locate_ipinfo(proxy, token, timeout)
+    if maxmind:
+        return _locate_maxmind(proxy, maxmind, host, timeout)
+    if os.environ.get("IPINFO_TOKEN"):
+        return _locate_ipinfo(proxy, os.environ["IPINFO_TOKEN"], timeout)
+    maxmind = _maxmind_from_environment()
+    if maxmind:
+        return _locate_maxmind(proxy, maxmind, host, timeout)
 
     def lookup() -> Location:
         from .sync_api import sync_playwright
@@ -634,7 +671,8 @@ def _draw(constraints: List[Tuple[str, List[str]]], user_agent: Optional[str]) -
 def generate(*, headless: bool = True, locale: Union[str, Sequence[str], None] = None, timezone: Optional[str] = None,
              proxy: Union[str, Dict[str, str], None] = None, screen: Optional[Screen] = None, strict: bool = False,
              channel: Optional[str] = None, executable_path: Optional[str] = None,
-             ipinfo_token: Optional[str] = None) -> Fingerprint:
+             ipinfo_token: Optional[str] = None, maxmind: Optional[Tuple[Union[int, str], str]] = None,
+             maxmind_host: Optional[str] = None) -> Fingerprint:
     """Draws a fingerprint of the browser stealthwright launches with channel / executable_path.
 
     The user agent, client hints, headers, GPU, memory and fonts are the real ones; the screen too
@@ -643,13 +681,15 @@ def generate(*, headless: bool = True, locale: Union[str, Sequence[str], None] =
 
     locale: the languages to announce, a tag ("de-DE", completed as Chrome does) or a list (taken
     as is). timezone: an IANA name ("Europe/Berlin"). By default those of the proxy's exit IP when
-    proxy is given (looked up with locate(); ipinfo_token: the IPinfo token it uses, see locate()),
+    proxy is given (looked up with locate(); ipinfo_token, maxmind, maxmind_host: the IPinfo token
+    or MaxMind account it uses, see locate()),
     else the machine's.
     screen: Screen(min_width=..., max_width=..., min_height=..., max_height=...) bounds, headless.
     strict: raise when the screen bounds cannot be met instead of loosening them.
     """
     real = machine(channel, executable_path)
-    location = locate(proxy, channel=channel, executable_path=executable_path, token=ipinfo_token) if proxy else None
+    location = (locate(proxy, channel=channel, executable_path=executable_path, token=ipinfo_token,
+                       maxmind=maxmind, maxmind_host=maxmind_host) if proxy else None)
     if locale is not None:
         languages = chrome_languages(locale) if isinstance(locale, str) else list(locale)
     else:

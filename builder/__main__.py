@@ -41,29 +41,53 @@ IPINFO_REQUIRES = [
     'cachetools>=4.2,<9; extra == "ipinfo"',
     'aiohttp>=3,<4; extra == "ipinfo"',
 ]
+# stealthwright.geoip2, MaxMind's GeoIP2 library (vendored), used by fingerprint.locate(maxmind=...);
+# its own bounds, and the socks extra of requests for SOCKS proxies.
+GEOIP2_REQUIRES = [
+    'requests[socks]>=2.24.0,<3; extra == "geoip2"',
+    'aiohttp>=3.14.1,<4; extra == "geoip2"',
+    'maxminddb>=3.3.0,<4; extra == "geoip2"',
+]
+# GeoIP2 reads its version from its installed metadata, which a vendored copy has none of.
+GEOIP2_VERSION = "5.4.0"
 
 
-def add_vendored(package: Path, name: str, module: str) -> dict[str, bytes]:
-    """Copies vendor/<name> into the package as <module>, its absolute imports of <name> rewritten;
-    returns its license for the wheel."""
+def add_vendored(package: Path, name: str, module: str,
+                 replace: dict[str, tuple[str, str]] | None = None) -> dict[str, bytes]:
+    """Copies vendor/<name> into the package as <module>, its absolute imports of <name> rewritten
+    (and the replace texts, by file name, changed: each must be found once); returns its license
+    for the wheel."""
     vendor = ROOT / "vendor" / name
     target = package / module
+    replace = dict(replace or {})
+    inside = f"{package.name}.{module}"
     for source in sorted(vendor.rglob("*.py")):
         destination = target / source.relative_to(vendor)
         destination.parent.mkdir(parents=True, exist_ok=True)
         text = source.read_text(encoding="utf-8")
-        text = re.sub(rf"^(\s*from\s+){name}\.", rf"\g<1>{package.name}.{module}.", text, flags=re.M)
+        text = re.sub(rf"^(\s*from\s+){name}\.", rf"\g<1>{inside}.", text, flags=re.M)
+        # import name -> the package bound to name; import name.x -> the same, x loaded.
+        text = re.sub(rf"^([ \t]*)import {name}$", rf"\g<1>from {package.name} import {module} as {name}", text, flags=re.M)
+        text = re.sub(rf"^([ \t]*)import {name}\.([\w.]+)$",
+                      rf"\g<1>import {inside}.\g<2>\n\g<1>from {package.name} import {module} as {name}", text, flags=re.M)
         if re.search(rf"^\s*(from|import)\s+{name}\b", text, flags=re.M):
             raise RuntimeError(f"{name} import left in {source}")
+        if source.name in replace:
+            old, new = replace.pop(source.name)
+            if text.count(old) != 1:
+                raise RuntimeError(f"{old!r} not found once in {source}")
+            text = text.replace(old, new)
         destination.write_text(text, encoding="utf-8")
+    if replace:
+        raise RuntimeError(f"no such files in vendor/{name}: {sorted(replace)}")
     license_text = (vendor / "LICENSE").read_bytes()
     (target / "LICENSE").write_bytes(license_text)
     return {f"{name}/LICENSE": license_text}
 
 
 def add_fingerprint(package: Path) -> dict[str, bytes]:
-    """Copies the addons and the vendored browserforge generator and ipinfo library into the
-    package; returns their licenses."""
+    """Copies the addons and the vendored browserforge generator, ipinfo and geoip2 libraries
+    into the package; returns their licenses."""
     for addon in sorted((ROOT / "addons").glob("*.py")):
         shutil.copyfile(addon, package / addon.name)
     licenses = add_vendored(package, "browserforge", "_browserforge")
@@ -71,6 +95,8 @@ def add_fingerprint(package: Path) -> dict[str, bytes]:
         '"""browserforge\'s fingerprint generator (Apache-2.0), vendored: see LICENSE."""\n', encoding="utf-8")
     # The ipinfo package keeps its own __init__.py (it exports the handlers).
     licenses.update(add_vendored(package, "ipinfo", "ipinfo"))
+    licenses.update(add_vendored(package, "geoip2", "geoip2",
+                                 {"__init__.py": ('version("geoip2")', repr(GEOIP2_VERSION))}))
     return licenses
 
 
@@ -102,8 +128,8 @@ def build(source_wheel: Path, out_dir: Path) -> Path:
         readme = (ROOT / "README.md").read_text(encoding="utf-8") if (ROOT / "README.md").exists() else ""
         wheel = write_wheel(
             package, version, tag,
-            requires=[*(metadata.get_all("Requires-Dist") or []), *FINGERPRINT_REQUIRES, *HTTP_REQUIRES, *IPINFO_REQUIRES],
-            extras=["fingerprint", "http", "ipinfo"],
+            requires=[*(metadata.get_all("Requires-Dist") or []), *FINGERPRINT_REQUIRES, *HTTP_REQUIRES, *IPINFO_REQUIRES, *GEOIP2_REQUIRES],
+            extras=["fingerprint", "http", "ipinfo", "geoip2"],
             requires_python=metadata.get("Requires-Python", ">=3.9"),
             licenses=licenses, readme=readme, out_dir=out_dir,
         )
