@@ -1,21 +1,17 @@
 """This module contains the expressions applicable for CronTrigger's fields."""
 
-from __future__ import annotations
+__all__ = (
+    "AllExpression",
+    "LastDayOfMonthExpression",
+    "RangeExpression",
+    "WeekdayPositionExpression",
+    "WeekdayRangeExpression",
+)
 
 import re
 from calendar import monthrange
-from datetime import datetime
-from re import Pattern
-from typing import TYPE_CHECKING, ClassVar
 
-import attrs
-from attr.validators import instance_of, optional
-
-from ..._converters import as_int
-from ..._validators import non_negative_number, positive_number
-
-if TYPE_CHECKING:
-    from .fields import BaseField
+from apscheduler.util import asint
 
 WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 MONTHS = [
@@ -34,96 +30,90 @@ MONTHS = [
 ]
 
 
-def get_weekday_index(weekday: str) -> int:
-    try:
-        return WEEKDAYS.index(weekday.lower())
-    except ValueError:
-        raise ValueError(f"Invalid weekday name {weekday!r}") from None
-
-
-@attrs.define(slots=True)
 class AllExpression:
-    value_re: ClassVar[Pattern] = re.compile(r"\*(?:/(?P<step>\d+))?$")
+    value_re = re.compile(r"\*(?:/(?P<step>\d+))?$")
 
-    step: int | None = attrs.field(
-        converter=as_int,
-        validator=optional([instance_of(int), positive_number]),
-        default=None,
-    )
+    def __init__(self, step=None):
+        self.step = asint(step)
+        if self.step == 0:
+            raise ValueError("Increment must be higher than 0")
 
-    def validate_range(self, field_name: str, min_value: int, max_value: int) -> None:
-        value_range = max_value - min_value
+    def validate_range(self, field_name):
+        from apscheduler.triggers.cron.fields import MAX_VALUES, MIN_VALUES
+
+        value_range = MAX_VALUES[field_name] - MIN_VALUES[field_name]
         if self.step and self.step > value_range:
             raise ValueError(
                 f"the step value ({self.step}) is higher than the total range of the "
                 f"expression ({value_range})"
             )
 
-    def get_next_value(self, dateval: datetime, field: BaseField) -> int | None:
-        start = field.get_value(dateval)
-        minval = field.get_min(dateval)
-        maxval = field.get_max(dateval)
+    def get_next_value(self, date, field):
+        start = field.get_value(date)
+        minval = field.get_min(date)
+        maxval = field.get_max(date)
         start = max(start, minval)
 
         if not self.step:
-            nextval = start
+            next = start
         else:
             distance_to_next = (self.step - (start - minval)) % self.step
-            nextval = start + distance_to_next
+            next = start + distance_to_next
 
-        return nextval if nextval <= maxval else None
+        if next <= maxval:
+            return next
 
-    def __str__(self) -> str:
-        return f"*/{self.step}" if self.step else "*"
+    def __eq__(self, other):
+        return isinstance(other, self.__class__) and self.step == other.step
+
+    def __str__(self):
+        if self.step:
+            return f"*/{self.step}"
+        return "*"
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}({self.step})"
 
 
-@attrs.define(kw_only=True)
 class RangeExpression(AllExpression):
-    value_re: ClassVar[Pattern] = re.compile(
-        r"(?P<first>\d+)(?:-(?P<last>\d+))?(?:/(?P<step>\d+))?$"
-    )
+    value_re = re.compile(r"(?P<first>\d+)(?:-(?P<last>\d+))?(?:/(?P<step>\d+))?$")
 
-    first: int = attrs.field(
-        converter=as_int, validator=[instance_of(int), non_negative_number]
-    )
-    last: int | None = attrs.field(
-        converter=as_int,
-        validator=optional([instance_of(int), non_negative_number]),
-        default=None,
-    )
-
-    def __attrs_post_init__(self) -> None:
-        if self.last is None and self.step is None:
-            self.last = self.first
-
-        if self.last is not None and self.first > self.last:
+    def __init__(self, first, last=None, step=None):
+        super().__init__(step)
+        first = asint(first)
+        last = asint(last)
+        if last is None and step is None:
+            last = first
+        if last is not None and first > last:
             raise ValueError(
                 "The minimum value in a range must not be higher than the maximum"
             )
+        self.first = first
+        self.last = last
 
-    def validate_range(self, field_name: str, min_value: int, max_value: int) -> None:
-        super().validate_range(field_name, min_value, max_value)
-        if self.first < min_value:
+    def validate_range(self, field_name):
+        from apscheduler.triggers.cron.fields import MAX_VALUES, MIN_VALUES
+
+        super().validate_range(field_name)
+        if self.first < MIN_VALUES[field_name]:
             raise ValueError(
-                f"the first value ({self.first}) is lower than the minimum value "
-                f"({min_value})"
+                f"the first value ({self.first}) is lower than the minimum value ({MIN_VALUES[field_name]})"
             )
-        if self.last is not None and self.last > max_value:
+        if self.last is not None and self.last > MAX_VALUES[field_name]:
             raise ValueError(
-                f"the last value ({self.last}) is higher than the maximum value "
-                f"({max_value})"
+                f"the last value ({self.last}) is higher than the maximum value ({MAX_VALUES[field_name]})"
             )
-        value_range = (self.last or max_value) - self.first
+        value_range = (self.last or MAX_VALUES[field_name]) - self.first
         if self.step and self.step > value_range:
             raise ValueError(
                 f"the step value ({self.step}) is higher than the total range of the "
                 f"expression ({value_range})"
             )
 
-    def get_next_value(self, dateval: datetime, field: BaseField) -> int | None:
-        startval = field.get_value(dateval)
-        minval = field.get_min(dateval)
-        maxval = field.get_max(dateval)
+    def get_next_value(self, date, field):
+        startval = field.get_value(date)
+        minval = field.get_min(date)
+        maxval = field.get_max(date)
 
         # Apply range limits
         minval = max(minval, self.first)
@@ -137,88 +127,119 @@ class RangeExpression(AllExpression):
 
         return nextval if nextval <= maxval else None
 
-    def __str__(self) -> str:
+    def __eq__(self, other):
+        return (
+            isinstance(other, self.__class__)
+            and self.first == other.first
+            and self.last == other.last
+        )
+
+    def __str__(self):
         if self.last != self.first and self.last is not None:
-            rangeval = f"{self.first}-{self.last}"
+            range = f"{self.first}-{self.last}"
         else:
-            rangeval = str(self.first)
+            range = str(self.first)
 
         if self.step:
-            return f"{rangeval}/{self.step}"
+            return f"{range}/{self.step}"
 
-        return rangeval
+        return range
+
+    def __repr__(self):
+        args = [str(self.first)]
+        if (self.last != self.first and self.last is not None) or self.step:
+            args.append(str(self.last))
+
+        if self.step:
+            args.append(str(self.step))
+
+        return "{}({})".format(self.__class__.__name__, ", ".join(args))
 
 
 class MonthRangeExpression(RangeExpression):
-    value_re: ClassVar[Pattern] = re.compile(
-        r"(?P<first>[a-z]+)(?:-(?P<last>[a-z]+))?", re.IGNORECASE
-    )
+    value_re = re.compile(r"(?P<first>[a-z]+)(?:-(?P<last>[a-z]+))?", re.IGNORECASE)
 
-    def __init__(self, first: str, last: str | None = None):
+    def __init__(self, first, last=None):
         try:
             first_num = MONTHS.index(first.lower()) + 1
         except ValueError:
-            raise ValueError(f"Invalid month name {first!r}") from None
+            raise ValueError(f'Invalid month name "{first}"')
 
         if last:
             try:
                 last_num = MONTHS.index(last.lower()) + 1
             except ValueError:
-                raise ValueError(f"Invalid month name {last!r}") from None
+                raise ValueError(f'Invalid month name "{last}"')
         else:
             last_num = None
 
-        super().__init__(first=first_num, last=last_num)
+        super().__init__(first_num, last_num)
 
-    def __str__(self) -> str:
+    def __str__(self):
         if self.last != self.first and self.last is not None:
             return f"{MONTHS[self.first - 1]}-{MONTHS[self.last - 1]}"
-
         return MONTHS[self.first - 1]
 
+    def __repr__(self):
+        args = [f"'{MONTHS[self.first]}'"]
+        if self.last != self.first and self.last is not None:
+            args.append(f"'{MONTHS[self.last - 1]}'")
+        return "{}({})".format(self.__class__.__name__, ", ".join(args))
 
-@attrs.define(kw_only=True, init=False)
+
 class WeekdayRangeExpression(RangeExpression):
-    value_re: ClassVar[Pattern] = re.compile(
-        r"(?P<first>[a-z]+)(?:-(?P<last>[a-z]+))?", re.IGNORECASE
-    )
+    value_re = re.compile(r"(?P<first>[a-z]+)(?:-(?P<last>[a-z]+))?", re.IGNORECASE)
 
-    def __init__(self, first: str, last: str | None = None):
-        first_num = get_weekday_index(first)
-        last_num = get_weekday_index(last) if last else None
-        self.__attrs_init__(first=first_num, last=last_num)
+    def __init__(self, first, last=None):
+        try:
+            first_num = WEEKDAYS.index(first.lower())
+        except ValueError:
+            raise ValueError(f'Invalid weekday name "{first}"')
 
-    def __str__(self) -> str:
+        if last:
+            try:
+                last_num = WEEKDAYS.index(last.lower())
+            except ValueError:
+                raise ValueError(f'Invalid weekday name "{last}"')
+        else:
+            last_num = None
+
+        super().__init__(first_num, last_num)
+
+    def __str__(self):
         if self.last != self.first and self.last is not None:
             return f"{WEEKDAYS[self.first]}-{WEEKDAYS[self.last]}"
-
         return WEEKDAYS[self.first]
 
+    def __repr__(self):
+        args = [f"'{WEEKDAYS[self.first]}'"]
+        if self.last != self.first and self.last is not None:
+            args.append(f"'{WEEKDAYS[self.last]}'")
+        return "{}({})".format(self.__class__.__name__, ", ".join(args))
 
-@attrs.define(kw_only=True, init=False)
+
 class WeekdayPositionExpression(AllExpression):
-    options: ClassVar[tuple[str, ...]] = ("1st", "2nd", "3rd", "4th", "5th", "last")
-    value_re: ClassVar[Pattern] = re.compile(
-        f"(?P<option_name>{'|'.join(options)}) +(?P<weekday_name>(?:\\d+|\\w+))",
+    options = ["1st", "2nd", "3rd", "4th", "5th", "last"]
+    value_re = re.compile(
+        r"(?P<option_name>{}) +(?P<weekday_name>(?:\d+|\w+))".format("|".join(options)),
         re.IGNORECASE,
     )
 
-    option_num: int
-    weekday: int
-
-    def __init__(self, *, option_name: str, weekday_name: str):
-        option_num = self.options.index(option_name.lower())
+    def __init__(self, option_name, weekday_name):
+        super().__init__(None)
         try:
-            weekday = WEEKDAYS.index(weekday_name.lower())
+            self.option_num = self.options.index(option_name.lower())
         except ValueError:
-            raise ValueError(f"Invalid weekday name {weekday_name!r}") from None
+            raise ValueError(f'Invalid weekday position "{option_name}"')
 
-        self.__attrs_init__(option_num=option_num, weekday=weekday)
+        try:
+            self.weekday = WEEKDAYS.index(weekday_name.lower())
+        except ValueError:
+            raise ValueError(f'Invalid weekday name "{weekday_name}"')
 
-    def get_next_value(self, dateval: datetime, field: BaseField) -> int | None:
-        # Figure out the weekday of the month's first day and the number of days in that
-        # month
-        first_day_wday, last_day = monthrange(dateval.year, dateval.month)
+    def get_next_value(self, date, field):
+        # Figure out the weekday of the month's first day and the number of days in that month
+        first_day_wday, last_day = monthrange(date.year, date.month)
 
         # Calculate which day of the month is the first of the target weekdays
         first_hit_day = self.weekday - first_day_wday + 1
@@ -231,23 +252,34 @@ class WeekdayPositionExpression(AllExpression):
         else:
             target_day = first_hit_day + ((last_day - first_hit_day) // 7) * 7
 
-        if last_day >= target_day >= dateval.day:
+        if target_day <= last_day and target_day >= date.day:
             return target_day
-        else:
-            return None
 
-    def __str__(self) -> str:
+    def __eq__(self, other):
+        return (
+            super().__eq__(other)
+            and self.option_num == other.option_num
+            and self.weekday == other.weekday
+        )
+
+    def __str__(self):
         return f"{self.options[self.option_num]} {WEEKDAYS[self.weekday]}"
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}('{self.options[self.option_num]}', '{WEEKDAYS[self.weekday]}')"
 
 
 class LastDayOfMonthExpression(AllExpression):
-    value_re: ClassVar[Pattern] = re.compile(r"last", re.IGNORECASE)
+    value_re = re.compile(r"last", re.IGNORECASE)
 
-    def __init__(self) -> None:
+    def __init__(self):
         super().__init__(None)
 
-    def get_next_value(self, dateval: datetime, field: BaseField) -> int | None:
-        return monthrange(dateval.year, dateval.month)[1]
+    def get_next_value(self, date, field):
+        return monthrange(date.year, date.month)[1]
 
-    def __str__(self) -> str:
+    def __str__(self):
         return "last"
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}()"

@@ -1,47 +1,51 @@
-from __future__ import annotations
-
 from datetime import datetime
-from typing import Any
 
-import attrs
-from attr.validators import instance_of
+from tzlocal import get_localzone
 
-from .._converters import as_aware_datetime
-from .._utils import require_state_version
-from ..abc import Trigger
+from apscheduler.triggers.base import BaseTrigger
+from apscheduler.util import astimezone, convert_to_datetime, datetime_repr
 
 
-@attrs.define
-class DateTrigger(Trigger):
+class DateTrigger(BaseTrigger):
     """
-    Triggers once on the given date/time.
+    Triggers once on the given datetime. If ``run_date`` is left empty, current time is used.
 
-    :param run_time: the date/time to run the job at
+    :param datetime|str run_date: the date/time to run the job at
+    :param datetime.tzinfo|str timezone: time zone for ``run_date`` if it doesn't have one already
     """
 
-    run_time: datetime = attrs.field(
-        converter=as_aware_datetime, validator=instance_of(datetime)
-    )
-    _completed: bool = attrs.field(init=False, eq=False, default=False)
+    __slots__ = "run_date"
 
-    def next(self) -> datetime | None:
-        if not self._completed:
-            self._completed = True
-            return self.run_time
+    def __init__(self, run_date=None, timezone=None):
+        timezone = astimezone(timezone) or get_localzone()
+        if run_date is not None:
+            self.run_date = convert_to_datetime(run_date, timezone, "run_date")
         else:
-            return None
+            self.run_date = datetime.now(timezone)
 
-    def __getstate__(self) -> dict[str, Any]:
-        return {
-            "version": 1,
-            "run_time": self.run_time,
-            "completed": self._completed,
-        }
+    def get_next_fire_time(self, previous_fire_time, now):
+        return self.run_date if previous_fire_time is None else None
 
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        require_state_version(self, state, 1)
-        self.run_time = state["run_time"]
-        self._completed = state["completed"]
+    def __getstate__(self):
+        return {"version": 1, "run_date": self.run_date}
 
-    def __repr__(self) -> str:
-        return f"{self.__class__.__name__}('{self.run_time}')"
+    def __setstate__(self, state):
+        # This is for compatibility with APScheduler 3.0.x
+        if isinstance(state, tuple):
+            state = state[1]
+
+        if state.get("version", 1) > 1:
+            raise ValueError(
+                f"Got serialized data for version {state['version']} of "
+                f"{self.__class__.__name__}, but only version 1 can be handled"
+            )
+
+        self.run_date = state["run_date"]
+
+    def __str__(self):
+        return f"date[{datetime_repr(self.run_date)}]"
+
+    def __repr__(self):
+        return (
+            f"<{self.__class__.__name__} (run_date='{datetime_repr(self.run_date)}')>"
+        )

@@ -1,150 +1,114 @@
-from __future__ import annotations
-
-from abc import abstractmethod
-from datetime import datetime, timedelta
-from typing import Any
-
-import attrs
-
-from .._converters import as_aware_datetime, as_timedelta, list_converter
-from .._exceptions import MaxIterationsReached
-from .._marshalling import marshal_object, unmarshal_object
-from .._utils import require_state_version
-from ..abc import Trigger
+from apscheduler.triggers.base import BaseTrigger
+from apscheduler.util import obj_to_ref, ref_to_obj
 
 
-@attrs.define
-class BaseCombiningTrigger(Trigger):
-    triggers: list[Trigger]
-    _next_fire_times: list[datetime | None] = attrs.field(
-        init=False, eq=False, converter=list_converter(as_aware_datetime), factory=list
-    )
+class BaseCombiningTrigger(BaseTrigger):
+    __slots__ = ("jitter", "triggers")
 
-    def __getstate__(self) -> dict[str, Any]:
+    def __init__(self, triggers, jitter=None):
+        self.triggers = triggers
+        self.jitter = jitter
+
+    def __getstate__(self):
         return {
             "version": 1,
-            "triggers": [marshal_object(trigger) for trigger in self.triggers],
-            "next_fire_times": self._next_fire_times,
+            "triggers": [
+                (obj_to_ref(trigger.__class__), trigger.__getstate__())
+                for trigger in self.triggers
+            ],
+            "jitter": self.jitter,
         }
 
-    @abstractmethod
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        self.triggers = [
-            unmarshal_object(*trigger_state) for trigger_state in state["triggers"]
-        ]
-        self._next_fire_times = state["next_fire_times"]
+    def __setstate__(self, state):
+        if state.get("version", 1) > 1:
+            raise ValueError(
+                f"Got serialized data for version {state['version']} of "
+                f"{self.__class__.__name__}, but only versions up to 1 can be handled"
+            )
+
+        self.jitter = state["jitter"]
+        self.triggers = []
+        for clsref, state in state["triggers"]:
+            cls = ref_to_obj(clsref)
+            trigger = cls.__new__(cls)
+            trigger.__setstate__(state)
+            self.triggers.append(trigger)
+
+    def __repr__(self):
+        return "<{}({}{})>".format(
+            self.__class__.__name__,
+            self.triggers,
+            f", jitter={self.jitter}" if self.jitter else "",
+        )
 
 
-@attrs.define
 class AndTrigger(BaseCombiningTrigger):
     """
-    Fires on times produced by the enclosed triggers whenever the fire times are within
-    the given threshold.
+    Always returns the earliest next fire time that all the given triggers can agree on.
+    The trigger is considered to be finished when any of the given triggers has finished its
+    schedule.
 
-    If the produced fire times are not within the given threshold of each other, the
-    trigger(s) that produced the earliest fire time will be asked for their next fire
-    time and the iteration is restarted. If instead all the triggers agree on a fire
-    time, all the triggers are asked for their next fire times and the earliest of the
-    previously produced fire times will be returned.
+    Trigger alias: ``and``
 
-    This trigger will be finished when any of the enclosed trigger has finished.
+    .. warning:: This trigger should only be used to combine triggers that fire on
+        specific times of day, such as
+        :class:`~apscheduler.triggers.cron.CronTrigger` and
+        class:`~apscheduler.triggers.calendarinterval.CalendarIntervalTrigger`.
+        Attempting to use it with
+        :class:`~apscheduler.triggers.interval.IntervalTrigger` will likely result in
+        the scheduler hanging as it tries to find a fire time that matches exactly
+        between fire times produced by all the given triggers.
 
-    :param triggers: triggers to combine
-    :param threshold: maximum time difference between the next fire times of the
-        triggers in order for the earliest of them to be returned from :meth:`next` (in
-        seconds, or as timedelta)
-    :param max_iterations: maximum number of iterations of fire time calculations before
-        giving up
+    :param list triggers: triggers to combine
+    :param int|None jitter: delay the job execution by ``jitter`` seconds at most
     """
 
-    threshold: timedelta = attrs.field(converter=as_timedelta, default=1)
-    max_iterations: int = 10000
+    __slots__ = ()
 
-    def next(self) -> datetime | None:
-        if not self._next_fire_times:
-            # Fill out the fire times on the first run
-            self._next_fire_times = [t.next() for t in self.triggers]
+    def get_next_fire_time(self, previous_fire_time, now):
+        while True:
+            fire_times = [
+                trigger.get_next_fire_time(previous_fire_time, now)
+                for trigger in self.triggers
+            ]
+            if None in fire_times:
+                return None
+            elif min(fire_times) == max(fire_times):
+                return self._apply_jitter(fire_times[0], self.jitter, now)
+            else:
+                now = max(fire_times)
 
-        for _ in range(self.max_iterations):
-            # Find the earliest and latest fire times
-            earliest_fire_time: datetime | None = None
-            latest_fire_time: datetime | None = None
-            for fire_time in self._next_fire_times:
-                # If any of the fire times is None, this trigger is finished
-                if fire_time is None:
-                    return None
-
-                if earliest_fire_time is None or earliest_fire_time > fire_time:
-                    earliest_fire_time = fire_time
-
-                if latest_fire_time is None or latest_fire_time < fire_time:
-                    latest_fire_time = fire_time
-
-            # Replace all the fire times that were within the threshold
-            for i, _trigger in enumerate(self.triggers):
-                if self._next_fire_times[i] - earliest_fire_time <= self.threshold:
-                    self._next_fire_times[i] = self.triggers[i].next()
-
-            # If all the fire times were within the threshold, return the earliest one
-            if latest_fire_time - earliest_fire_time <= self.threshold:
-                return earliest_fire_time
-        else:
-            raise MaxIterationsReached
-
-    def __getstate__(self) -> dict[str, Any]:
-        state = super().__getstate__()
-        state["threshold"] = self.threshold
-        state["max_iterations"] = self.max_iterations
-        return state
-
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        require_state_version(self, state, 1)
-        super().__setstate__(state)
-        self.threshold = state["threshold"]
-        self.max_iterations = state["max_iterations"]
-
-    def __repr__(self) -> str:
-        return (
-            f"{self.__class__.__name__}({self.triggers}, "
-            f"threshold={self.threshold.total_seconds()}, "
-            f"max_iterations={self.max_iterations})"
-        )
+    def __str__(self):
+        return "and[{}]".format(", ".join(str(trigger) for trigger in self.triggers))
 
 
-@attrs.define
 class OrTrigger(BaseCombiningTrigger):
     """
-    Fires on every fire time of every trigger in chronological order.
-    If two or more triggers produce the same fire time, it will only be used once.
+    Always returns the earliest next fire time produced by any of the given triggers.
+    The trigger is considered finished when all the given triggers have finished their schedules.
 
-    This trigger will be finished when none of the enclosed triggers can produce any new
-    fire times.
+    Trigger alias: ``or``
 
-    :param triggers: triggers to combine
+    :param list triggers: triggers to combine
+    :param int|None jitter: delay the job execution by ``jitter`` seconds at most
+
+    .. note:: Triggers that depends on the previous fire time, such as the interval trigger, may
+        seem to behave strangely since they are always passed the previous fire time produced by
+        any of the given triggers.
     """
 
-    def next(self) -> datetime | None:
-        # Fill out the fire times on the first run
-        if not self._next_fire_times:
-            self._next_fire_times = [t.next() for t in self.triggers]
+    __slots__ = ()
 
-        # Find out the earliest of the fire times
-        earliest_time: datetime | None = min(
-            (fire_time for fire_time in self._next_fire_times if fire_time is not None),
-            default=None,
-        )
-        if earliest_time is not None:
-            # Generate new fire times for the trigger(s) that generated the earliest
-            # fire time
-            for i, fire_time in enumerate(self._next_fire_times):
-                if fire_time == earliest_time:
-                    self._next_fire_times[i] = self.triggers[i].next()
+    def get_next_fire_time(self, previous_fire_time, now):
+        fire_times = [
+            trigger.get_next_fire_time(previous_fire_time, now)
+            for trigger in self.triggers
+        ]
+        fire_times = [fire_time for fire_time in fire_times if fire_time is not None]
+        if fire_times:
+            return self._apply_jitter(min(fire_times), self.jitter, now)
+        else:
+            return None
 
-        return earliest_time
-
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        require_state_version(self, state, 1)
-        super().__setstate__(state)
-
-    def __repr__(self) -> str:
-        return f"{self.__class__.__name__}({self.triggers})"
+    def __str__(self):
+        return "or[{}]".format(", ".join(str(trigger) for trigger in self.triggers))

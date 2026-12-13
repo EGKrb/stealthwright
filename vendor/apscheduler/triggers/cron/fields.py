@@ -1,24 +1,25 @@
-"""
-Fields represent CronTrigger options which map to :class:`~datetime.datetime` fields.
-"""
+"""Fields represent CronTrigger options which map to :class:`~datetime.datetime` fields."""
 
-from __future__ import annotations
+__all__ = (
+    "DEFAULT_VALUES",
+    "MAX_VALUES",
+    "MIN_VALUES",
+    "BaseField",
+    "DayOfMonthField",
+    "DayOfWeekField",
+    "WeekField",
+)
 
 import re
 from calendar import monthrange
-from collections.abc import Mapping, Sequence
-from datetime import datetime
-from typing import Any, ClassVar
 
-from .expressions import (
-    WEEKDAYS,
+from apscheduler.triggers.cron.expressions import (
     AllExpression,
     LastDayOfMonthExpression,
     MonthRangeExpression,
     RangeExpression,
     WeekdayPositionExpression,
     WeekdayRangeExpression,
-    get_weekday_index,
 )
 
 MIN_VALUES = {
@@ -36,12 +37,12 @@ MAX_VALUES = {
     "month": 12,
     "day": 31,
     "week": 53,
-    "day_of_week": 7,
+    "day_of_week": 6,
     "hour": 23,
     "minute": 59,
     "second": 59,
 }
-DEFAULT_VALUES: Mapping[str, str | int] = {
+DEFAULT_VALUES = {
     "year": "*",
     "month": 1,
     "day": 1,
@@ -55,32 +56,24 @@ SEPARATOR = re.compile(" *, *")
 
 
 class BaseField:
-    __slots__ = "expressions", "name"
+    REAL = True
+    COMPILERS = [AllExpression, RangeExpression]
 
-    real: ClassVar[bool] = True
-    compilers: ClassVar[Any] = (AllExpression, RangeExpression)
-
-    def __init_subclass__(cls, real: bool = True, extra_compilers: Sequence = ()):
-        cls.real = real
-        if extra_compilers:
-            cls.compilers += extra_compilers
-
-    def __init__(self, name: str, exprs: int | str):
+    def __init__(self, name, exprs, is_default=False):
         self.name = name
-        self.expressions: list = []
-        for expr in SEPARATOR.split(str(exprs).strip()):
-            self.append_expression(expr)
+        self.is_default = is_default
+        self.compile_expressions(exprs)
 
-    def get_min(self, dateval: datetime) -> int:
+    def get_min(self, dateval):
         return MIN_VALUES[self.name]
 
-    def get_max(self, dateval: datetime) -> int:
+    def get_max(self, dateval):
         return MAX_VALUES[self.name]
 
-    def get_value(self, dateval: datetime) -> int:
+    def get_value(self, dateval):
         return getattr(dateval, self.name)
 
-    def get_next_value(self, dateval: datetime) -> int | None:
+    def get_next_value(self, dateval):
         smallest = None
         for expr in self.expressions:
             value = expr.get_next_value(dateval, self)
@@ -89,86 +82,68 @@ class BaseField:
 
         return smallest
 
-    def append_expression(self, expr: str) -> None:
-        for compiler in self.compilers:
+    def compile_expressions(self, exprs):
+        self.expressions = []
+
+        # Split a comma-separated expression list, if any
+        for expr in SEPARATOR.split(str(exprs).strip()):
+            self.compile_expression(expr)
+
+    def compile_expression(self, expr):
+        for compiler in self.COMPILERS:
             match = compiler.value_re.match(expr)
             if match:
                 compiled_expr = compiler(**match.groupdict())
 
                 try:
-                    compiled_expr.validate_range(
-                        self.name, MIN_VALUES[self.name], MAX_VALUES[self.name]
-                    )
-                except ValueError as exc:
+                    compiled_expr.validate_range(self.name)
+                except ValueError as e:
                     raise ValueError(
-                        f"Error validating expression {expr!r}: {exc}"
-                    ) from exc
+                        f"Error validating expression {expr!r}: {e}"
+                    ) from None
 
                 self.expressions.append(compiled_expr)
                 return
 
-        raise ValueError(f"Unrecognized expression {expr!r} for field {self.name!r}")
+        raise ValueError(f'Unrecognized expression "{expr}" for field "{self.name}"')
 
-    def __str__(self) -> str:
+    def __eq__(self, other):
+        return (
+            isinstance(self, self.__class__) and self.expressions == other.expressions
+        )
+
+    def __str__(self):
         expr_strings = (str(e) for e in self.expressions)
         return ",".join(expr_strings)
 
+    def __repr__(self):
+        return f"{self.__class__.__name__}('{self.name}', '{self}')"
 
-class WeekField(BaseField, real=False):
-    __slots__ = ()
 
-    def get_value(self, dateval: datetime) -> int:
+class WeekField(BaseField):
+    REAL = False
+
+    def get_value(self, dateval):
         return dateval.isocalendar()[1]
 
 
-class DayOfMonthField(
-    BaseField, extra_compilers=(WeekdayPositionExpression, LastDayOfMonthExpression)
-):
-    __slots__ = ()
+class DayOfMonthField(BaseField):
+    COMPILERS = BaseField.COMPILERS + [
+        WeekdayPositionExpression,
+        LastDayOfMonthExpression,
+    ]
 
-    def get_max(self, dateval: datetime) -> int:
+    def get_max(self, dateval):
         return monthrange(dateval.year, dateval.month)[1]
 
 
-class DayOfWeekField(BaseField, real=False, extra_compilers=(WeekdayRangeExpression,)):
-    __slots__ = ()
+class DayOfWeekField(BaseField):
+    REAL = False
+    COMPILERS = BaseField.COMPILERS + [WeekdayRangeExpression]
 
-    def append_expression(self, expr: str) -> None:
-        # Convert numeric weekday expressions into textual ones
-        match = RangeExpression.value_re.match(expr)
-        if match:
-            groups = match.groups()
-            for group in groups[:2]:
-                if group is not None and not 0 <= int(group) <= 7:
-                    raise ValueError(f"Invalid weekday number {group!r}")
-
-            first = int(groups[0]) - 1
-            first = 6 if first < 0 else first
-            if groups[1]:
-                last = int(groups[1]) - 1
-                last = 6 if last < 0 else last
-            else:
-                last = first
-
-            expr = f"{WEEKDAYS[first]}-{WEEKDAYS[last]}"
-
-        # For expressions like Sun-Tue or Sat-Mon, add two expressions that together
-        # cover the expected weekdays
-        match = WeekdayRangeExpression.value_re.match(expr)
-        if match and match.groups()[1]:
-            groups = match.groups()
-            first_index = get_weekday_index(groups[0])
-            last_index = get_weekday_index(groups[1])
-            if first_index > last_index:
-                super().append_expression(f"{WEEKDAYS[0]}-{groups[1]}")
-                super().append_expression(f"{groups[0]}-{WEEKDAYS[-1]}")
-                return
-
-        super().append_expression(expr)
-
-    def get_value(self, dateval: datetime) -> int:
+    def get_value(self, dateval):
         return dateval.weekday()
 
 
-class MonthField(BaseField, extra_compilers=(MonthRangeExpression,)):
-    __slots__ = ()
+class MonthField(BaseField):
+    COMPILERS = BaseField.COMPILERS + [MonthRangeExpression]

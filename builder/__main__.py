@@ -48,18 +48,82 @@ GEOIP2_REQUIRES = [
     'aiohttp>=3.14.1,<4; extra == "geoip2"',
     'maxminddb>=3.3.0,<4; extra == "geoip2"',
 ]
-# stealthwright.apscheduler, APScheduler 4 (vendored, a pre-release), used by stealthwright.schedules:
-# its dependencies, anyio from 4.1 for to_thread.run_sync(abandon_on_cancel=); Python 3.11 and up.
-APSCHEDULER_REQUIRES = [
-    'anyio>=4.1,<5; python_version >= "3.11" and extra == "apscheduler"',
-    'attrs>=22.1; python_version >= "3.11" and extra == "apscheduler"',
-    'tenacity>=8.0,<10.0; python_version >= "3.11" and extra == "apscheduler"',
-    'tzlocal>=3.0; python_version >= "3.11" and extra == "apscheduler"',
-]
-# Its __init__ gives the classes it re-exports its own name, found by the prefix of their modules.
-APSCHEDULER_REPLACE = {
-    "__init__.py": ('.startswith("apscheduler.")', '.startswith("stealthwright.apscheduler.")'),
+# stealthwright.apscheduler, APScheduler 3 (vendored), used by stealthwright.schedules: its dependency.
+APSCHEDULER_REQUIRES = ['tzlocal>=3.0; extra == "apscheduler"']
+APSCHEDULER_VERSION = "3.11.3"
+# Its plugins (the aliases "interval", "cron", "threadpool", "memory"...): the entry points of its
+# pyproject.toml, which only an installed APScheduler has; the copy gets them written in.
+APSCHEDULER_PLUGINS = {
+    "triggers": {
+        "calendarinterval": "triggers.calendarinterval:CalendarIntervalTrigger",
+        "date": "triggers.date:DateTrigger",
+        "interval": "triggers.interval:IntervalTrigger",
+        "cron": "triggers.cron:CronTrigger",
+        "and": "triggers.combining:AndTrigger",
+        "or": "triggers.combining:OrTrigger",
+    },
+    "executors": {
+        "debug": "executors.debug:DebugExecutor",
+        "threadpool": "executors.pool:ThreadPoolExecutor",
+        "processpool": "executors.pool:ProcessPoolExecutor",
+        "asyncio": "executors.asyncio:AsyncIOExecutor",
+        "gevent": "executors.gevent:GeventExecutor",
+        "tornado": "executors.tornado:TornadoExecutor",
+        "twisted": "executors.twisted:TwistedExecutor",
+    },
+    "jobstores": {
+        "memory": "jobstores.memory:MemoryJobStore",
+        "sqlalchemy": "jobstores.sqlalchemy:SQLAlchemyJobStore",
+        "mongodb": "jobstores.mongodb:MongoDBJobStore",
+        "rethinkdb": "jobstores.rethinkdb:RethinkDBJobStore",
+        "redis": "jobstores.redis:RedisJobStore",
+        "zookeeper": "jobstores.zookeeper:ZooKeeperJobStore",
+        "etcd": "jobstores.etcd:EtcdJobStore",
+    },
 }
+APSCHEDULER_PLUGIN_LOOKUP = """\
+    # The `group=...` API is only available in the backport, used in <=3.7, and in std>=3.10.
+    if (3, 8) <= sys.version_info < (3, 10):
+        _trigger_plugins = {
+            ep.name: ep for ep in entry_points()["apscheduler.triggers"]
+        }
+        _executor_plugins = {
+            ep.name: ep for ep in entry_points()["apscheduler.executors"]
+        }
+        _jobstore_plugins = {
+            ep.name: ep for ep in entry_points()["apscheduler.jobstores"]
+        }
+    else:
+        _trigger_plugins = {
+            ep.name: ep for ep in entry_points(group="apscheduler.triggers")
+        }
+        _executor_plugins = {
+            ep.name: ep for ep in entry_points(group="apscheduler.executors")
+        }
+        _jobstore_plugins = {
+            ep.name: ep for ep in entry_points(group="apscheduler.jobstores")
+        }
+"""
+
+
+def apscheduler_replace() -> dict[str, list[tuple[str, str]]]:
+    """The version, and the plugins written in as the entry points they are, naming the copy."""
+    lines = ["    # stealthwright: the entry points of APScheduler's pyproject.toml, for this copy.\n"]
+    for kind, plugins in APSCHEDULER_PLUGINS.items():
+        attribute = {"triggers": "_trigger_plugins", "executors": "_executor_plugins", "jobstores": "_jobstore_plugins"}[kind]
+        lines.append(f"    {attribute} = {{\n        name: EntryPoint(name, value, {f'apscheduler.{kind}'!r})\n"
+                     "        for name, value in (\n")
+        lines += [f"            ({name!r}, {f'stealthwright.apscheduler.{value}'!r}),\n" for name, value in plugins.items()]
+        lines.append("        )\n    }\n")
+    return {
+        "__init__.py": [('importlib_metadata.version("APScheduler").split("-")[0]', repr(APSCHEDULER_VERSION))],
+        "schedulers/base.py": [
+            ("from importlib.metadata import entry_points\n", "from importlib.metadata import EntryPoint, entry_points\n"),
+            (APSCHEDULER_PLUGIN_LOOKUP, "".join(lines)),
+        ],
+    }
+
+
 # GeoIP2 reads its version from its installed metadata, which a vendored copy has none of.
 GEOIP2_VERSION = "5.4.0"
 # Same for PyrateLimiter (vendored, standard library only: no extra), used by stealthwright.http's
@@ -128,7 +192,7 @@ def add_fingerprint(package: Path) -> dict[str, bytes]:
     licenses.update(add_vendored(package, "pyrate_limiter", "pyrate_limiter", {"_version.py": (
         "importlib.metadata.version(__package__ or __name__)", repr(PYRATE_LIMITER_VERSION))}))
     licenses.update(add_vendored(package, "huey", "huey", HUEY_REPLACE))
-    licenses.update(add_vendored(package, "apscheduler", "apscheduler", APSCHEDULER_REPLACE))
+    licenses.update(add_vendored(package, "apscheduler", "apscheduler", apscheduler_replace()))
     return licenses
 
 

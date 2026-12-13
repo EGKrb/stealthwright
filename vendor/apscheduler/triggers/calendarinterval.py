@@ -3,16 +3,17 @@ from __future__ import annotations
 from datetime import date, datetime, time, timedelta, tzinfo
 from typing import Any
 
-import attrs
-from attr.validators import instance_of, optional
+from tzlocal import get_localzone
 
-from .._converters import as_aware_datetime, as_date, as_timezone
-from .._utils import require_state_version, timezone_repr
-from ..abc import Trigger
+from apscheduler.triggers.base import BaseTrigger
+from apscheduler.util import (
+    asdate,
+    astimezone,
+    timezone_repr,
+)
 
 
-@attrs.define(kw_only=True)
-class CalendarIntervalTrigger(Trigger):
+class CalendarIntervalTrigger(BaseTrigger):
     """
     Runs the task on specified calendar-based intervals always at the same exact time of
     day.
@@ -57,50 +58,71 @@ class CalendarIntervalTrigger(Trigger):
     :param second: second to run the task at
     :param start_date: first date to trigger on (defaults to current date if omitted)
     :param end_date: latest possible date to trigger on
-    :param timezone: time zone to use for calculating the next fire time
+    :param timezone: time zone to use for calculating the next fire time (defaults
+        to scheduler timezone if created via the scheduler, otherwise the local time
+        zone)
+    :param jitter: delay the job execution by ``jitter`` seconds at most
     """
 
-    years: int = 0
-    months: int = 0
-    weeks: int = 0
-    days: int = 0
-    hour: int = 0
-    minute: int = 0
-    second: int = 0
-    start_date: date = attrs.field(
-        converter=as_date, validator=instance_of(date), factory=date.today
-    )
-    end_date: date | None = attrs.field(
-        converter=as_date, validator=optional(instance_of(date)), default=None
-    )
-    timezone: tzinfo = attrs.field(
-        converter=as_timezone, validator=instance_of(tzinfo), default="local"
-    )
-    _time: time = attrs.field(init=False, eq=False)
-    _last_fire_date: date | None = attrs.field(
-        init=False, eq=False, converter=as_aware_datetime, default=None
+    __slots__ = (
+        "_time",
+        "days",
+        "end_date",
+        "jitter",
+        "months",
+        "start_date",
+        "timezone",
+        "weeks",
+        "years",
     )
 
-    def __attrs_post_init__(self) -> None:
-        self._time = time(self.hour, self.minute, self.second, tzinfo=self.timezone)
+    def __init__(
+        self,
+        *,
+        years: int = 0,
+        months: int = 0,
+        weeks: int = 0,
+        days: int = 0,
+        hour: int = 0,
+        minute: int = 0,
+        second: int = 0,
+        start_date: date | str | None = None,
+        end_date: date | str | None = None,
+        timezone: str | tzinfo | None = None,
+        jitter: int | None = None,
+    ):
+        if timezone:
+            self.timezone = astimezone(timezone)
+        else:
+            self.timezone = astimezone(get_localzone())
+
+        self.years = years
+        self.months = months
+        self.weeks = weeks
+        self.days = days
+        self.start_date = asdate(start_date) or date.today()
+        self.end_date = asdate(end_date)
+        self.jitter = jitter
+        self._time = time(hour, minute, second, tzinfo=self.timezone)
 
         if self.years == self.months == self.weeks == self.days == 0:
             raise ValueError("interval must be at least 1 day long")
 
-        if self.start_date and self.end_date and self.start_date > self.end_date:
+        if self.end_date and self.start_date > self.end_date:
             raise ValueError("end_date cannot be earlier than start_date")
 
-    def next(self) -> datetime | None:
-        previous_date: date = self._last_fire_date
+    def get_next_fire_time(
+        self, previous_fire_time: datetime | None, now: datetime
+    ) -> datetime | None:
         while True:
-            if previous_date:
-                year, month = previous_date.year, previous_date.month
+            if previous_fire_time:
+                year, month = previous_fire_time.year, previous_fire_time.month
                 while True:
                     month += self.months
                     year += self.years + (month - 1) // 12
                     month = (month - 1) % 12 + 1
                     try:
-                        next_date = date(year, month, previous_date.day)
+                        next_date = date(year, month, previous_fire_time.day)
                     except ValueError:
                         pass  # Nonexistent date
                     else:
@@ -119,10 +141,9 @@ class CalendarIntervalTrigger(Trigger):
 
             # Check if the time is off due to normalization and a forward DST shift
             if next_time.timetz() != self._time:
-                previous_date = next_date
+                previous_fire_time = next_time.date()
             else:
-                self._last_fire_date = next_date
-                return next_time
+                return self._apply_jitter(next_time, self.jitter, now)
 
     def __getstate__(self) -> dict[str, Any]:
         return {
@@ -132,17 +153,22 @@ class CalendarIntervalTrigger(Trigger):
             "start_date": self.start_date,
             "end_date": self.end_date,
             "timezone": self.timezone,
-            "last_fire_date": self._last_fire_date,
+            "jitter": self.jitter,
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        require_state_version(self, state, 1)
+        if state.get("version", 1) > 1:
+            raise ValueError(
+                f"Got serialized data for version {state['version']} of "
+                f"{self.__class__.__name__}, but only versions up to 1 can be handled"
+            )
+
         self.years, self.months, self.weeks, self.days = state["interval"]
         self.start_date = state["start_date"]
         self.end_date = state["end_date"]
         self.timezone = state["timezone"]
+        self.jitter = state["jitter"]
         self._time = time(*state["time"], tzinfo=self.timezone)
-        self._last_fire_date = state["last_fire_date"]
 
     def __repr__(self) -> str:
         fields = []

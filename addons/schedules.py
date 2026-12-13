@@ -1,88 +1,125 @@
-"""Browser jobs for APScheduler 4 (stealthwright.apscheduler, vendored; the apscheduler extra):
-a job executor whose threads each keep their own browser, each job getting a new page in a new
+"""Browser jobs for APScheduler (stealthwright.apscheduler, vendored; the apscheduler extra): an
+executor whose threads each keep their own browser, each run of a job getting a new page in a new
 context.
 
-    from stealthwright.apscheduler import Scheduler
-    from stealthwright.apscheduler.triggers.interval import IntervalTrigger
-    from stealthwright.schedules import BrowserJobExecutor
+    from stealthwright.apscheduler.schedulers.blocking import BlockingScheduler
+    from stealthwright.schedules import BrowserJobExecutor, browser_job
 
-    def title(page, url):                      # a module-level function, as APScheduler wants
+    @browser_job
+    def title(page, url):
         page.goto(url)
-        return page.title()
+        print(page.title())
 
-    with Scheduler() as scheduler:
-        scheduler.job_executors["browser"] = BrowserJobExecutor(launch={"channel": "chrome"}, workers=2)
-        scheduler.add_schedule(title, IntervalTrigger(minutes=5), args=["https://example.com/"],
-                               job_executor="browser")
-        scheduler.run_until_stopped()
+    scheduler = BlockingScheduler(executors={"browser": BrowserJobExecutor(launch={"channel": "chrome"}, workers=2)},
+                                  job_defaults={"misfire_grace_time": 60})
+    scheduler.add_job(title, "interval", minutes=5, args=["https://example.com/"], executor="browser")
+    scheduler.start()
 
-The Sync API is bound to its thread, so is a browser: APScheduler's thread pool lets its idle
-threads go, which would strand their browsers, so the executor has threads of its own. They live
-as long as the scheduler, launch their browser at their first job, and close it when the scheduler
-stops.
+The Sync API is bound to its thread, so is a browser: the executor's threads live as long as it
+does, launch their browser at their first job, and close it when the scheduler shuts down.
+APScheduler checks a job's arguments against its function when the job is added: @browser_job
+tells it that the page is not among them. A job that starts more than misfire_grace_time after its
+time is skipped as missed (1 s by default): jobs that wait for a worker, the first ones while its
+browser launches, need more.
 """
 
 import concurrent.futures
-import contextvars
+import functools
+import inspect
 import queue
 import threading
-from contextlib import AsyncExitStack
 from typing import Any, Callable, Dict, List, Optional
 
 try:
-    from anyio import CancelScope, to_thread
-
-    from .apscheduler.abc import JobExecutor
+    from .apscheduler.executors.base import BaseExecutor, run_job
 except ImportError as error:  # pragma: no cover
-    raise ImportError("stealthwright.schedules needs APScheduler's dependencies: pip install stealthwright[apscheduler]") from error
+    raise ImportError("stealthwright.schedules needs APScheduler's dependency: pip install stealthwright[apscheduler]") from error
 
 from . import tasks
 
-__all__ = ["BrowserJobExecutor"]
+__all__ = ["BrowserJobExecutor", "browser_job"]
 
 
-class BrowserJobExecutor(JobExecutor):
+def browser_job(function: Callable[..., Any]) -> Callable[..., Any]:
+    """Marks a function as a browser job, its first parameter the page that BrowserJobExecutor
+    gives it: APScheduler then checks the job's arguments against the others. The function is
+    returned as it is, only its signature (__signature__) without the page."""
+    signature = inspect.signature(function)
+    parameters = list(signature.parameters.values())
+    if not parameters or parameters[0].kind not in (inspect.Parameter.POSITIONAL_ONLY,
+                                                    inspect.Parameter.POSITIONAL_OR_KEYWORD):
+        raise TypeError(f"{function.__qualname__}: a browser job takes the page as its first parameter")
+    function.__signature__ = signature.replace(parameters=parameters[1:])  # type: ignore[attr-defined]
+    return function
+
+
+class _WithPage:
+    """The job as APScheduler's run_job() sees it: its function given a new page at each call."""
+
+    def __init__(self, job: Any, executor: "BrowserJobExecutor"):
+        self._job = job
+        self._executor = executor
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._job, name)
+
+    @property
+    def func(self) -> Callable[..., Any]:
+        return functools.partial(self._executor._call, self._job.func)
+
+    def __str__(self) -> str:
+        return str(self._job)
+
+    def __repr__(self) -> str:
+        return repr(self._job)
+
+
+class BrowserJobExecutor(BaseExecutor):
     """Runs a job's function with a new page, before the job's arguments: in a new context
     (new_context) of the browser of one of its worker threads (browser_type, launched with launch),
-    closed after the job. workers: how many jobs run at once (one browser each)."""
+    closed after the call. workers: how many jobs run at once (one browser each)."""
 
-    def __init__(self, *, browser_type: str = "chromium", launch: Optional[Dict[str, Any]] = None,
+    def __init__(self, browser_type: str = "chromium", launch: Optional[Dict[str, Any]] = None,
                  new_context: Optional[Dict[str, Any]] = None, workers: int = 1):
-        if workers < 1:
+        super().__init__()
+        if int(workers) < 1:
             raise ValueError("workers must be at least 1")
         self.browser_type = browser_type
         self.launch = dict(launch or {})
         self.new_context = dict(new_context or {})
-        self.workers = workers
+        self.workers = int(workers)
         self._queue: "queue.Queue[Any]" = queue.Queue()
         self._threads: List[threading.Thread] = []
 
-    async def start(self, exit_stack: AsyncExitStack) -> None:
+    def start(self, scheduler: Any, alias: str) -> None:
+        super().start(scheduler, alias)
         self._queue = queue.Queue()
         self._threads = [threading.Thread(target=self._work, name=f"stealthwright-browser-job-{index}", daemon=True)
                          for index in range(self.workers)]
         for thread in self._threads:
             thread.start()
-        exit_stack.push_async_callback(self._stop)
 
-    async def run_job(self, func: Callable[..., Any], job: Any) -> Any:
-        future: "concurrent.futures.Future[Any]" = concurrent.futures.Future()
-        # The job's context (current_job...) goes with it, as anyio's threads take it.
-        self._queue.put((contextvars.copy_context(), func, job, future))
-        try:
-            return await to_thread.run_sync(future.result, abandon_on_cancel=True)
-        except BaseException:
-            future.cancel()  # not started yet: it never will
-            raise
-
-    async def _stop(self) -> None:
-        for _ in self._threads:
-            self._queue.put(None)
+    def shutdown(self, wait: bool = True) -> None:
+        """Lets the jobs already submitted run, then each thread closes its browser."""
         threads, self._threads = self._threads, []
-        # Shielded: a scheduler left by its context manager is stopped by cancellation, and its
-        # browsers must still be closed before it returns.
-        with CancelScope(shield=True):
-            await to_thread.run_sync(lambda: [thread.join() for thread in threads])
+        for _ in threads:
+            self._queue.put(None)
+        if wait:
+            for thread in threads:
+                thread.join()
+
+    def _do_submit_job(self, job: Any, run_times: List[Any]) -> None:
+        future: "concurrent.futures.Future[Any]" = concurrent.futures.Future()
+
+        def done(finished: "concurrent.futures.Future[Any]") -> None:
+            error = finished.exception()
+            if error is not None:
+                self._run_job_error(job.id, error, error.__traceback__)
+            else:
+                self._run_job_success(job.id, finished.result())
+
+        future.add_done_callback(done)
+        self._queue.put((future, job, run_times))
 
     def _work(self) -> None:
         try:
@@ -90,21 +127,21 @@ class BrowserJobExecutor(JobExecutor):
                 item = self._queue.get()
                 if item is None:
                     return
-                context, func, job, future = item
+                future, job, run_times = item
                 if not future.set_running_or_notify_cancel():
                     continue
                 try:
-                    result = context.run(self._run, func, job)
-                except BaseException as error:  # noqa: BLE001  (given to the job)
+                    events = run_job(_WithPage(job, self), job._jobstore_alias, run_times, self._logger.name)
+                except BaseException as error:  # noqa: BLE001  (given to the scheduler)
                     future.set_exception(error)
                 else:
-                    future.set_result(result)
+                    future.set_result(events)
         finally:
             tasks.close()
 
-    def _run(self, func: Callable[..., Any], job: Any) -> Any:
+    def _call(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         context = tasks.browser(self.browser_type, **self.launch).new_context(**self.new_context)
         try:
-            return func(context.new_page(), *job.args, **job.kwargs)
+            return func(context.new_page(), *args, **kwargs)
         finally:
             context.close()

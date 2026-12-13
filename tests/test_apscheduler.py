@@ -1,4 +1,4 @@
-"""stealthwright.apscheduler: APScheduler 4, vendored, and stealthwright.schedules: browser jobs."""
+"""stealthwright.apscheduler: APScheduler 3, vendored, and stealthwright.schedules: browser jobs."""
 
 import os
 import sys
@@ -9,89 +9,140 @@ import pytest
 
 from conftest import CHANNEL, HEADLESS
 
-if sys.version_info < (3, 11):
-    pytest.skip("APScheduler 4 needs Python 3.11", allow_module_level=True)
-for _name in ("anyio", "attrs", "tenacity", "tzlocal"):
-    pytest.importorskip(_name)
+pytest.importorskip("tzlocal")
 
 from stealthwright import apscheduler  # noqa: E402
-from stealthwright.apscheduler import JobOutcome, Scheduler, current_job  # noqa: E402
-from stealthwright.apscheduler.triggers.interval import IntervalTrigger  # noqa: E402
-from stealthwright.schedules import BrowserJobExecutor  # noqa: E402
+from stealthwright.apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED  # noqa: E402
+from stealthwright.apscheduler.schedulers.background import BackgroundScheduler  # noqa: E402
+from stealthwright.schedules import BrowserJobExecutor, browser_job  # noqa: E402
 
 LAUNCH = {"channel": CHANNEL, "headless": HEADLESS}
-SEEN = []
 
 
-# The jobs: module-level functions, as APScheduler refers to them by name.
-def visit(page, url, wait=0.0):
+@browser_job
+def visit(page, url, seen, wait=0.0):
     page.goto(url)
     time.sleep(wait)
-    SEEN.append((threading.current_thread().name, page.context.browser, current_job.get().id))
+    seen.append((threading.current_thread().name, page.context.browser, page.context))
     return page.title() + "|" + page.evaluate("navigator.language")
 
 
+@browser_job
 def fail(page):
     raise ValueError("from the job")
 
 
-def scheduler_with(executor):
-    scheduler = Scheduler()
-    scheduler.job_executors["browser"] = executor
-    return scheduler
+def running(executor):
+    """A background scheduler with the executor, and the events of its jobs by job id."""
+    # The jobs that wait for a worker (its browser launching) would miss the default 1 s grace time.
+    scheduler = BackgroundScheduler(executors={"browser": executor}, job_defaults={"misfire_grace_time": 60})
+    events = {}
+    done = threading.Condition()
+
+    def listen(event):
+        with done:
+            events[event.job_id] = event
+            done.notify_all()
+
+    scheduler.add_listener(listen, EVENT_JOB_EXECUTED | EVENT_JOB_ERROR)
+
+    def wait_for(count, timeout=120):
+        with done:
+            assert done.wait_for(lambda: len(events) >= count, timeout)
+
+    return scheduler, events, wait_for
 
 
 def test_vendored_library():
     """The package is APScheduler's own, inside stealthwright: its modules use it, not an
-    apscheduler of site-packages, and it names its re-exported classes after itself."""
-    from stealthwright.apscheduler import Job, abc, executors
+    apscheduler of site-packages, its version is set, and its plugin aliases name the copy."""
+    from stealthwright.apscheduler.executors.pool import ThreadPoolExecutor
+    from stealthwright.apscheduler.jobstores.memory import MemoryJobStore
+    from stealthwright.apscheduler.schedulers.base import BaseScheduler
+    from stealthwright.apscheduler.triggers.cron import CronTrigger
+    from stealthwright.apscheduler.triggers.interval import IntervalTrigger
 
     root = os.path.dirname(apscheduler.__file__)
+    assert apscheduler.__version__ == "3.11.3" and apscheduler.version_info == (3, 11, 3)
     assert root.endswith(os.path.join("stealthwright", "apscheduler"))
-    assert os.path.exists(os.path.join(root, "LICENSE")) and os.path.exists(os.path.join(root, "py.typed"))
-    assert Job.__module__ == "stealthwright.apscheduler" and Scheduler.__module__ == "stealthwright.apscheduler"
-    assert issubclass(BrowserJobExecutor, abc.JobExecutor) and executors.thread.ThreadPoolJobExecutor
+    assert os.path.exists(os.path.join(root, "LICENSE"))
     assert "apscheduler" not in sys.modules
-    with open(os.path.join(root, "executors", "qt.py"), encoding="utf-8") as file:
-        assert "from stealthwright.apscheduler import Job, current_job" in file.read()
+    plugins = BaseScheduler._trigger_plugins
+    assert set(plugins) == {"calendarinterval", "date", "interval", "cron", "and", "or"}
+    assert plugins["interval"].load() is IntervalTrigger and plugins["cron"].load() is CronTrigger
+    assert BaseScheduler._executor_plugins["threadpool"].load() is ThreadPoolExecutor
+    assert BaseScheduler._jobstore_plugins["memory"].load() is MemoryJobStore
+    assert set(BaseScheduler._executor_plugins) >= {"debug", "processpool", "asyncio", "gevent", "tornado", "twisted"}
+    assert set(BaseScheduler._jobstore_plugins) >= {"sqlalchemy", "mongodb", "rethinkdb", "redis", "zookeeper", "etcd"}
+
+    scheduler = BackgroundScheduler()
+    scheduler.start()
+    try:
+        job = scheduler.add_job(len, "interval", seconds=60, args=["abc"])  # aliases, as in the docs
+        assert isinstance(job.trigger, IntervalTrigger)
+        assert isinstance(scheduler.add_job(len, "cron", minute="*/5", args=["x"]).trigger, CronTrigger)
+    finally:
+        scheduler.shutdown()
 
 
 def test_browser_jobs(server):
-    """Jobs on two worker threads: a new context each, one browser per thread, the job's context
-    variables, errors given to the job, and the browsers closed when the scheduler stops."""
-    SEEN.clear()
+    """Jobs on two worker threads: a new context each, one browser per thread, errors given to the
+    scheduler, and the browsers closed when it shuts down."""
     url = f"{server}/pages/app.html"
+    seen = []
     executor = BrowserJobExecutor(launch=LAUNCH, new_context={"locale": "de-DE"}, workers=2)
-    with scheduler_with(executor) as scheduler:
-        scheduler.start_in_background()
-        assert scheduler.run_job(visit, args=[url], job_executor="browser").endswith("|de-DE")
-        jobs = [scheduler.add_job(visit, args=[url], kwargs={"wait": 0.5}, job_executor="browser",
-                                  result_expiration_time=60) for _ in range(4)]
-        results = [scheduler.get_job_result(job) for job in jobs]
-        failed = scheduler.get_job_result(scheduler.add_job(fail, job_executor="browser", result_expiration_time=60))
-    assert all(result.outcome is JobOutcome.success and result.return_value.endswith("|de-DE") for result in results)
-    assert failed.outcome is JobOutcome.error and isinstance(failed.exception, ValueError)
-    assert {job_id for _, _, job_id in SEEN[1:]} == set(jobs)  # current_job seen in the job
+    scheduler, events, wait_for = running(executor)
+    scheduler.start()
+    try:
+        jobs = [scheduler.add_job(visit, args=[url, seen], kwargs={"wait": 0.5}, executor="browser") for _ in range(4)]
+        failed = scheduler.add_job(fail, executor="browser")
+        wait_for(5)
+    finally:
+        scheduler.shutdown(wait=True)
+    assert all(events[job.id].code == EVENT_JOB_EXECUTED and events[job.id].retval.endswith("|de-DE") for job in jobs)
+    assert events[failed.id].code == EVENT_JOB_ERROR and isinstance(events[failed.id].exception, ValueError)
     by_thread = {}
-    for name, browser, _ in SEEN:
+    for name, browser, _ in seen:
         by_thread.setdefault(name, set()).add(browser)
     assert set(by_thread) == {"stealthwright-browser-job-0", "stealthwright-browser-job-1"}  # two at once
     assert all(len(browsers) == 1 for browsers in by_thread.values())
+    assert len({context for _, _, context in seen}) == 4
     assert not any(browser.is_connected() for browsers in by_thread.values() for browser in browsers)
 
 
 def test_browser_schedule(server):
-    SEEN.clear()
-    with scheduler_with(BrowserJobExecutor(launch=LAUNCH)) as scheduler:
-        scheduler.add_schedule(visit, IntervalTrigger(seconds=0.5), args=[f"{server}/pages/app.html"],
-                               job_executor="browser")
-        scheduler.start_in_background()
+    seen = []
+    scheduler, events, _ = running(BrowserJobExecutor(launch=LAUNCH))
+    scheduler.add_job(visit, "interval", seconds=0.5, args=[f"{server}/pages/app.html", seen], executor="browser")
+    scheduler.start()
+    try:
         deadline = time.monotonic() + 60
-        while len(SEEN) < 3 and time.monotonic() < deadline:
+        while len(seen) < 3 and time.monotonic() < deadline:
             time.sleep(0.1)
-    assert len(SEEN) >= 3 and len({browser for _, browser, _ in SEEN}) == 1
+    finally:
+        scheduler.shutdown(wait=True)
+    assert len(seen) >= 3 and len({browser for _, browser, _ in seen}) == 1
 
 
 def test_workers_must_be_positive():
     with pytest.raises(ValueError):
         BrowserJobExecutor(workers=0)
+
+
+def test_browser_job_signature():
+    """APScheduler checks the arguments without the page; the function itself is unchanged."""
+    import inspect
+
+    from stealthwright.apscheduler.util import check_callable_args
+
+    def job(page, url, *, retries=1):
+        return page, url, retries
+
+    assert browser_job(job) is job and job("p", "u") == ("p", "u", 1)
+    assert list(inspect.signature(job).parameters) == ["url", "retries"]
+    check_callable_args(job, ["https://example.com/"], {})
+    with pytest.raises(ValueError):
+        check_callable_args(job, [], {})
+    for wrong in (lambda: None, lambda *, page: None):
+        with pytest.raises(TypeError):
+            browser_job(wrong)

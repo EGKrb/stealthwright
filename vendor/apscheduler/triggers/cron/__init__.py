@@ -1,17 +1,9 @@
-from __future__ import annotations
+from datetime import datetime, timedelta, timezone
 
-from collections.abc import Sequence
-from datetime import datetime, tzinfo
-from typing import Any, ClassVar
-
-import attrs
-from attr.validators import instance_of, optional
 from tzlocal import get_localzone
 
-from ..._converters import as_aware_datetime, as_datetime, as_timezone
-from ..._utils import require_state_version, time_exists, timezone_repr
-from ...abc import Trigger
-from .fields import (
+from apscheduler.triggers.base import BaseTrigger
+from apscheduler.triggers.cron.fields import (
     DEFAULT_VALUES,
     BaseField,
     DayOfMonthField,
@@ -19,121 +11,132 @@ from .fields import (
     MonthField,
     WeekField,
 )
+from apscheduler.util import (
+    astimezone,
+    convert_to_datetime,
+    datetime_ceil,
+    datetime_repr,
+    datetime_utc_add,
+)
+
+UTC = timezone.utc
 
 
-@attrs.define(kw_only=True)
-class CronTrigger(Trigger):
+class CronTrigger(BaseTrigger):
     """
-    Triggers when current time matches all specified time constraints, similarly to how
-    the UNIX cron scheduler works.
+    Triggers when current time matches all specified time constraints,
+    similarly to how the UNIX cron scheduler works.
 
-    :param year: 4-digit year
-    :param month: month (1-12)
-    :param day: day of the (1-31)
-    :param week: ISO week (1-53)
-    :param day_of_week: number or name of weekday (0-7 or sun,mon,tue,wed,thu,fri,sat,
-        sun)
-    :param hour: hour (0-23)
-    :param minute: minute (0-59)
-    :param second: second (0-59)
-    :param start_time: earliest possible date/time to trigger on (defaults to current
-        time)
-    :param end_time: latest possible date/time to trigger on
-    :param timezone: time zone to use for the date/time calculations
-        (defaults to the local timezone)
+    :param int|str year: 4-digit year
+    :param int|str month: month (1-12)
+    :param int|str day: day of month (1-31)
+    :param int|str week: ISO week (1-53)
+    :param int|str day_of_week: number or name of weekday (0-6 or mon,tue,wed,thu,fri,sat,sun)
+    :param int|str hour: hour (0-23)
+    :param int|str minute: minute (0-59)
+    :param int|str second: second (0-59)
+    :param datetime|str start_date: earliest possible date/time to trigger on (inclusive)
+    :param datetime|str end_date: latest possible date/time to trigger on (inclusive)
+    :param datetime.tzinfo|str timezone: time zone to use for the date/time calculations (defaults
+        to scheduler timezone)
+    :param int|None jitter: delay the job execution by ``jitter`` seconds at most
 
     .. note:: The first weekday is always **monday**.
     """
 
-    FIELDS_MAP: ClassVar[list[tuple[str, type[BaseField]]]] = [
-        ("year", BaseField),
-        ("month", MonthField),
-        ("day", DayOfMonthField),
-        ("week", WeekField),
-        ("day_of_week", DayOfWeekField),
-        ("hour", BaseField),
-        ("minute", BaseField),
-        ("second", BaseField),
-    ]
+    FIELD_NAMES = (
+        "year",
+        "month",
+        "day",
+        "week",
+        "day_of_week",
+        "hour",
+        "minute",
+        "second",
+    )
+    FIELDS_MAP = {
+        "year": BaseField,
+        "month": MonthField,
+        "week": WeekField,
+        "day": DayOfMonthField,
+        "day_of_week": DayOfWeekField,
+        "hour": BaseField,
+        "minute": BaseField,
+        "second": BaseField,
+    }
 
-    year: int | str | None = None
-    month: int | str | None = None
-    day: int | str | None = None
-    week: int | str | None = None
-    day_of_week: int | str | None = None
-    hour: int | str | None = None
-    minute: int | str | None = None
-    second: int | str | None = None
-    start_time: datetime = attrs.field(
-        converter=as_datetime,
-        validator=instance_of(datetime),
-        factory=datetime.now,
-    )
-    end_time: datetime | None = attrs.field(
-        converter=as_datetime,
-        validator=optional(instance_of(datetime)),
-        default=None,
-    )
-    timezone: tzinfo = attrs.field(
-        converter=as_timezone, validator=instance_of(tzinfo), factory=get_localzone
-    )
-    _fields: list[BaseField] = attrs.field(init=False, eq=False, factory=list)
-    _last_fire_time: datetime | None = attrs.field(
-        converter=as_aware_datetime, init=False, eq=False, default=None
-    )
+    __slots__ = "end_date", "fields", "jitter", "start_date", "timezone"
 
-    def __attrs_post_init__(self) -> None:
-        self.start_time = self._to_trigger_timezone(self.start_time, "start_time")
-        self.end_time = self._to_trigger_timezone(self.end_time, "end_time")
-        self._set_fields(
-            [
-                self.year,
-                self.month,
-                self.day,
-                self.week,
-                self.day_of_week,
-                self.hour,
-                self.minute,
-                self.second,
-            ]
+    def __init__(
+        self,
+        year=None,
+        month=None,
+        day=None,
+        week=None,
+        day_of_week=None,
+        hour=None,
+        minute=None,
+        second=None,
+        start_date=None,
+        end_date=None,
+        timezone=None,
+        jitter=None,
+    ):
+        if timezone:
+            self.timezone = astimezone(timezone)
+        elif isinstance(start_date, datetime) and start_date.tzinfo:
+            self.timezone = astimezone(start_date.tzinfo)
+        elif isinstance(end_date, datetime) and end_date.tzinfo:
+            self.timezone = astimezone(end_date.tzinfo)
+        else:
+            self.timezone = get_localzone()
+
+        self.start_date = convert_to_datetime(start_date, self.timezone, "start_date")
+        self.end_date = convert_to_datetime(end_date, self.timezone, "end_date")
+
+        self.jitter = jitter
+
+        values = dict(
+            (key, value)
+            for (key, value) in locals().items()
+            if key in self.FIELD_NAMES and value is not None
         )
+        self.fields = []
+        assign_defaults = False
+        for field_name in self.FIELD_NAMES:
+            if field_name in values:
+                exprs = values.pop(field_name)
+                is_default = False
+                assign_defaults = not values
+            elif assign_defaults:
+                exprs = DEFAULT_VALUES[field_name]
+                is_default = True
+            else:
+                exprs = "*"
+                is_default = True
 
-    def _set_fields(self, values: Sequence[int | str | None]) -> None:
-        self._fields = []
-        assigned_values = {
-            field_name: value
-            for (field_name, _), value in zip(self.FIELDS_MAP, values, strict=True)
-            if value is not None
-        }
-        for field_name, field_class in self.FIELDS_MAP:
-            exprs = assigned_values.pop(field_name, None)
-            if exprs is None:
-                exprs = "*" if assigned_values else DEFAULT_VALUES[field_name]
-
-            field = field_class(field_name, exprs)
-            self._fields.append(field)
+            field_class = self.FIELDS_MAP[field_name]
+            field = field_class(field_name, exprs, is_default)
+            self.fields.append(field)
 
     @classmethod
-    def from_crontab(
-        cls,
-        expr: str,
-        *,
-        start_time: datetime | None = None,
-        end_time: datetime | None = None,
-        timezone: tzinfo | str = "local",
-    ) -> CronTrigger:
+    def from_crontab(cls, expr, timezone=None):
         """
         Create a :class:`~CronTrigger` from a standard crontab expression.
 
-        See https://en.wikipedia.org/wiki/Cron for more information on the format
-        accepted here.
+        See https://en.wikipedia.org/wiki/Cron for more information on the format accepted here.
+
+        .. warning:: Due to a historical mistake, there is a mismatch between weekday
+            numbers, as APScheduler treats 0 as Monday while the original crontab treats
+            it as Sunday. This has been rectified in the v4.x series but cannot be
+            changed in the 3.x series due to backwards compatibility. See
+            `issue 286 <https://github.com/agronholm/apscheduler/issues/286>`_ for more
+            information.
 
         :param expr: minute, hour, day of month, month, day of week
-        :param start_time: earliest possible date/time to trigger on (defaults to current
-            time)
-        :param end_time: latest possible date/time to trigger on
-        :param timezone: time zone to use for the date/time calculations
-            (defaults to local timezone if omitted)
+        :param datetime.tzinfo|str timezone: time zone to use for the date/time calculations (
+            defaults to scheduler timezone)
+        :return: a :class:`~CronTrigger` instance
 
         """
         values = expr.split()
@@ -146,41 +149,26 @@ class CronTrigger(Trigger):
             day=values[2],
             month=values[3],
             day_of_week=values[4],
-            start_time=start_time or datetime.now(),
-            end_time=end_time,
             timezone=timezone,
         )
 
-    def _to_trigger_timezone(self, dt: datetime | None, name: str) -> datetime | None:
-        if dt is None:
-            return None
-
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=self.timezone)
-        else:
-            dt = dt.astimezone(self.timezone)
-
-        if not time_exists(dt):
-            raise ValueError(f"{name}={dt} does not exist")
-
-        return dt
-
-    def _increment_field_value(
-        self, dateval: datetime, fieldnum: int
-    ) -> tuple[datetime, int]:
+    def _increment_field_value(self, dateval, fieldnum):
         """
-        Increments the designated field and resets all less significant fields to their
-        minimum values.
+        Increments the designated field and resets all less significant fields to their minimum
+        values.
 
-        :return: a tuple containing the new date, and the number of the field that was
-            actually incremented
+        :type dateval: datetime
+        :type fieldnum: int
+        :return: a tuple containing the new date, and the number of the field that was actually
+            incremented
+        :rtype: tuple
         """
 
         values = {}
         i = 0
-        while i < len(self._fields):
-            field = self._fields[i]
-            if not field.real:
+        while i < len(self.fields):
+            field = self.fields[i]
+            if not field.REAL:
                 if i == fieldnum:
                     fieldnum -= 1
                     i -= 1
@@ -205,17 +193,13 @@ class CronTrigger(Trigger):
                     i += 1
 
         difference = datetime(**values) - dateval.replace(tzinfo=None)
-        dateval = datetime.fromtimestamp(
-            dateval.timestamp() + difference.total_seconds(), self.timezone
-        )
+        dateval = datetime_utc_add(dateval, difference)
         return dateval, fieldnum
 
-    def _set_field_value(
-        self, dateval: datetime, fieldnum: int, new_value: int
-    ) -> datetime:
+    def _set_field_value(self, dateval, fieldnum, new_value):
         values = {}
-        for i, field in enumerate(self._fields):
-            if field.real:
+        for i, field in enumerate(self.fields):
+            if field.REAL:
                 if i < fieldnum:
                     values[field.name] = field.get_value(dateval)
                 elif i > fieldnum:
@@ -225,77 +209,100 @@ class CronTrigger(Trigger):
 
         return datetime(**values, tzinfo=self.timezone, fold=dateval.fold)
 
-    def next(self) -> datetime | None:
-        if self._last_fire_time:
-            next_time = datetime.fromtimestamp(
-                self._last_fire_time.timestamp() + 1, self.timezone
-            )
+    def get_next_fire_time(self, previous_fire_time, now):
+        if previous_fire_time:
+            start_date = min(
+                now.astimezone(UTC),
+                datetime_utc_add(
+                    previous_fire_time, timedelta(microseconds=1)
+                ).astimezone(UTC),
+            ).astimezone(self.timezone)
+            if start_date == previous_fire_time:
+                start_date = datetime_utc_add(start_date, timedelta(microseconds=1))
         else:
-            next_time = self.start_time
+            start_date = (
+                max(now.astimezone(UTC), self.start_date.astimezone(UTC)).astimezone(
+                    self.timezone
+                )
+                if self.start_date
+                else now
+            )
 
         fieldnum = 0
-        while 0 <= fieldnum < len(self._fields):
-            field = self._fields[fieldnum]
-            curr_value = field.get_value(next_time)
-            next_value = field.get_next_value(next_time)
+        next_date = datetime_ceil(start_date).astimezone(self.timezone)
+        while 0 <= fieldnum < len(self.fields):
+            field = self.fields[fieldnum]
+            curr_value = field.get_value(next_date)
+            next_value = field.get_next_value(next_date)
 
             if next_value is None:
                 # No valid value was found
-                next_time, fieldnum = self._increment_field_value(
-                    next_time, fieldnum - 1
+                next_date, fieldnum = self._increment_field_value(
+                    next_date, fieldnum - 1
                 )
             elif next_value > curr_value:
                 # A valid, but higher than the starting value, was found
-                if field.real:
-                    next_time = self._set_field_value(next_time, fieldnum, next_value)
-                    if time_exists(next_time):
-                        fieldnum += 1
-                    else:
-                        # skip non-existent date
-                        next_time, fieldnum = self._increment_field_value(
-                            next_time, fieldnum
-                        )
+                if field.REAL:
+                    next_date = self._set_field_value(next_date, fieldnum, next_value)
+                    fieldnum += 1
                 else:
-                    next_time, fieldnum = self._increment_field_value(
-                        next_time, fieldnum
+                    next_date, fieldnum = self._increment_field_value(
+                        next_date, fieldnum
                     )
             else:
                 # A valid value was found, no changes necessary
                 fieldnum += 1
 
             # Return if the date has rolled past the end date
-            if self.end_time and next_time > self.end_time:
+            if self.end_date and next_date > self.end_date:
                 return None
 
         if fieldnum >= 0:
-            self._last_fire_time = next_time
-            return next_time
+            next_date = self._apply_jitter(next_date, self.jitter, now)
+            return min(next_date, self.end_date) if self.end_date else next_date
 
-        return None
-
-    def __getstate__(self) -> dict[str, Any]:
+    def __getstate__(self):
         return {
-            "version": 1,
+            "version": 2,
             "timezone": self.timezone,
-            "fields": [str(f) for f in self._fields],
-            "start_time": self.start_time,
-            "end_time": self.end_time,
-            "last_fire_time": self._last_fire_time,
+            "start_date": self.start_date,
+            "end_date": self.end_date,
+            "fields": self.fields,
+            "jitter": self.jitter,
         }
 
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        require_state_version(self, state, 1)
-        self.timezone = state["timezone"]
-        self.start_time = state["start_time"]
-        self.end_time = state["end_time"]
-        self._last_fire_time = state["last_fire_time"]
-        self._set_fields(state["fields"])
+    def __setstate__(self, state):
+        # This is for compatibility with APScheduler 3.0.x
+        if isinstance(state, tuple):
+            state = state[1]
 
-    def __repr__(self) -> str:
-        fields = [f"{field.name}={str(field)!r}" for field in self._fields]
-        fields.append(f"start_time={self.start_time.isoformat()!r}")
-        if self.end_time:
-            fields.append(f"end_time={self.end_time.isoformat()!r}")
+        if state.get("version", 1) > 2:
+            raise ValueError(
+                f"Got serialized data for version {state['version']} of "
+                f"{self.__class__.__name__}, but only versions up to 2 can be handled"
+            )
 
-        fields.append(f"timezone={timezone_repr(self.timezone)!r}")
-        return f"CronTrigger({', '.join(fields)})"
+        self.timezone = astimezone(state["timezone"])
+        self.start_date = state["start_date"]
+        self.end_date = state["end_date"]
+        self.fields = state["fields"]
+        self.jitter = state.get("jitter")
+
+    def __str__(self):
+        options = [f"{f.name}='{f}'" for f in self.fields if not f.is_default]
+        return "cron[{}]".format(", ".join(options))
+
+    def __repr__(self):
+        options = [f"{f.name}='{f}'" for f in self.fields if not f.is_default]
+        if self.start_date:
+            options.append(f"start_date={datetime_repr(self.start_date)!r}")
+        if self.end_date:
+            options.append(f"end_date={datetime_repr(self.end_date)!r}")
+        if self.jitter:
+            options.append(f"jitter={self.jitter}")
+
+        return "<{} ({}, timezone='{}')>".format(
+            self.__class__.__name__,
+            ", ".join(options),
+            self.timezone,
+        )
