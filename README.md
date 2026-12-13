@@ -237,6 +237,48 @@ curl_cffi seul reçoit le défi (403). Une fois le défi passé par le navigateu
 obtient la page (200), en navigation comme en `fetch`. La même `Session` sans les cookies reçoit de
 nouveau le défi.
 
+## File de tâches navigateur (huey)
+
+`stealthwright.tasks` fait tourner des tâches de navigateur dans une file
+[huey](https://github.com/coleifer/huey) (MIT, Charles Leifer), copiée dans la roue sous le nom
+`stealthwright.huey`. Une tâche est mise en file (SQLite, Redis, Postgres, fichiers ou mémoire), puis
+un consumer la fait tourner dans un de ses workers. Huey gère les reprises, les priorités, les tâches
+planifiées et périodiques (`crontab`), les verrous et les résultats.
+
+```py
+from stealthwright.huey import SqliteHuey
+from stealthwright.tasks import browser_task
+
+huey = SqliteHuey(filename="jobs.db")
+
+@browser_task(huey, launch={"channel": "chrome"}, new_context={"locale": "de-DE"}, retries=2)
+def title(page, url):
+    page.goto(url)
+    return page.title()
+
+result = title("https://example.com/")        # mis en file : l'appelant ne passe pas la page
+print(result(blocking=True))
+```
+
+```sh
+python -m stealthwright.huey.bin.huey_consumer jobs.huey -w 4     # 4 workers (threads)
+```
+
+Comme l'API synchrone, un navigateur est lié à son thread : chaque worker lance le sien à sa
+première tâche (`browser_type`, `launch=`) et le ferme quand le consumer s'arrête (les hooks
+`on_shutdown` de huey tournent dans chaque worker). Un navigateur fermé ou planté est relancé à la
+tâche suivante. Chaque tâche reçoit une page neuve dans un contexte neuf (`new_context=`), fermé après
+elle : rien ne passe d'une tâche à l'autre. Les autres arguments vont à `huey.task()` : `retries`,
+`retry_delay`, `priority`, `expires`, `timeout`, `context`, `name`... Les workers threads et processus
+conviennent ; pas les workers greenlet, l'API synchrone ayant sa propre boucle. En mode immédiat
+(`huey.immediate = True`), la tâche tourne dans le thread de l'appelant, qui garde son navigateur
+jusqu'à `stealthwright.tasks.close()`. `stealthwright.tasks.browser()` donne le navigateur du thread.
+
+`stealthwright.huey` est huey entier (API, consumer, `contrib`), utilisable aussi directement. Son
+cœur n'utilise que la bibliothèque standard : il est toujours là, sans extra. Redis, Postgres,
+`CySqliteHuey`, les statistiques et `contrib.mini` demandent `redis`, `psycopg`, `cysqlite`, `peewee`
+et `gevent`, à installer soi-même. Pour Django, l'application est `stealthwright.huey.contrib.djhuey`.
+
 ## Firefox et WebKit
 
 `p.firefox` et `p.webkit` sont patchés aussi ; la page de détection (`tests/pages/detect.html`) ne
@@ -504,6 +546,12 @@ qu'en HTTPS, comme en vrai, le client ouvre un tunnel `CONNECT` vers `geolite.in
 avec ses identifiants. Avec `STEALTHWRIGHT_TEST_NETWORK=1`, `MAXMIND_ACCOUNT_ID` et
 `MAXMIND_LICENSE_KEY`, une vraie recherche.
 
+`tests/test_huey.py` vérifie que `stealthwright.huey` est bien huey (version, licence, modules qui
+s'importent entre eux dans `stealthwright`, gabarits présents, chaînes de l'application Django
+réécrites, tâche simple), puis `browser_task` : en mode immédiat, un contexte neuf par tâche et un
+seul navigateur par thread, fermé par `tasks.close()` ; avec un vrai consumer à deux workers
+threads, un navigateur par worker, fermé à l'arrêt du consumer.
+
 `tests/test_pyrate_limiter.py` vérifie que `stealthwright.pyrate_limiter` est bien la bibliothèque
 PyrateLimiter (version, licence, modules et `extras` qui s'importent entre eux dans `stealthwright`),
 et le limiteur de `rate_limit=` : un bucket par hôte, l'attente d'un tour, les arguments refusés.
@@ -573,4 +621,6 @@ Python GeoIP2 de MaxMind (Apache-2.0, MaxMind), copiée sans modification dans `
 (version 5.4.0, voir `VENDORED.md`) et livrée en `stealthwright.geoip2` ; ses dépendances (requests,
 aiohttp, maxminddb) viennent de l'extra `geoip2`. Et pour PyrateLimiter (MIT, vutran1710), copié sans
 modification dans `vendor/pyrate_limiter` (commit `8caa30d`, après la version 4.6.0, voir
-`VENDORED.md`) et livré en `stealthwright.pyrate_limiter`, sans dépendance.
+`VENDORED.md`) et livré en `stealthwright.pyrate_limiter`, sans dépendance. Et pour huey (MIT, Charles Leifer), copié
+sans modification dans `vendor/huey` (version 3.5.5, voir `VENDORED.md`) et livré en
+`stealthwright.huey`, sans dépendance.

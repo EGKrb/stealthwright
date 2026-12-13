@@ -53,20 +53,34 @@ GEOIP2_VERSION = "5.4.0"
 # Same for PyrateLimiter (vendored, standard library only: no extra), used by stealthwright.http's
 # rate_limit=: its commit 8caa30d, numbered as its build (uv-dynamic-versioning) numbers it.
 PYRATE_LIMITER_VERSION = "4.6.0.post6.dev0+8caa30d"
+# huey (vendored, standard library only: no extra), used by stealthwright.tasks: its Django apps
+# name their modules in strings, which must name the copy.
+HUEY_REPLACE = {
+    "contrib/djhuey/__init__.py": ("default_backend_path = 'huey.RedisHuey'",
+                                   "default_backend_path = 'stealthwright.huey.RedisHuey'"),
+    "contrib/djhuey/stats/apps.py": ("name = 'huey.contrib.djhuey.stats'", "name = 'stealthwright.huey.contrib.djhuey.stats'"),
+}
 
 
 def add_vendored(package: Path, name: str, module: str,
-                 replace: dict[str, tuple[str, str]] | None = None) -> dict[str, bytes]:
-    """Copies vendor/<name> into the package as <module>, its absolute imports of <name> rewritten
-    (and the replace texts, by file name, changed: each must be found once); returns its license
-    for the wheel."""
+                 replace: dict[str, tuple[str, str] | list[tuple[str, str]]] | None = None) -> dict[str, bytes]:
+    """Copies vendor/<name> into the package as <module>: its Python files with their absolute
+    imports of <name> rewritten (and the replace texts, by path in vendor/<name>, changed: each must
+    be found once), its other files (templates, py.typed) as they are. Returns its license for the
+    wheel."""
     vendor = ROOT / "vendor" / name
     target = package / module
-    replace = dict(replace or {})
+    replace = {path: [changes] if isinstance(changes, tuple) else list(changes) for path, changes in (replace or {}).items()}
     inside = f"{package.name}.{module}"
-    for source in sorted(vendor.rglob("*.py")):
-        destination = target / source.relative_to(vendor)
+    for source in sorted(vendor.rglob("*")):
+        relative = source.relative_to(vendor)
+        if not source.is_file() or "__pycache__" in relative.parts or relative.as_posix() in ("VENDORED.md", "LICENSE"):
+            continue
+        destination = target / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
+        if source.suffix != ".py":
+            shutil.copyfile(source, destination)
+            continue
         text = source.read_text(encoding="utf-8")
         text = re.sub(rf"^(\s*from\s+){name}(?=[.\s])", rf"\g<1>{inside}", text, flags=re.M)
         # import name -> the package bound to name; import name.x -> the same, x loaded.
@@ -75,8 +89,7 @@ def add_vendored(package: Path, name: str, module: str,
                       rf"\g<1>import {inside}.\g<2>\n\g<1>from {package.name} import {module} as {name}", text, flags=re.M)
         if re.search(rf"^\s*(from|import)\s+{name}\b", text, flags=re.M):
             raise RuntimeError(f"{name} import left in {source}")
-        if source.name in replace:
-            old, new = replace.pop(source.name)
+        for old, new in replace.pop(relative.as_posix(), []):
             if text.count(old) != 1:
                 raise RuntimeError(f"{old!r} not found once in {source}")
             text = text.replace(old, new)
@@ -89,8 +102,8 @@ def add_vendored(package: Path, name: str, module: str,
 
 
 def add_fingerprint(package: Path) -> dict[str, bytes]:
-    """Copies the addons and the vendored browserforge generator, ipinfo, geoip2 and
-    pyrate_limiter libraries into the package; returns their licenses."""
+    """Copies the addons and the vendored browserforge generator, ipinfo, geoip2, pyrate_limiter
+    and huey libraries into the package; returns their licenses."""
     for addon in sorted((ROOT / "addons").glob("*.py")):
         shutil.copyfile(addon, package / addon.name)
     licenses = add_vendored(package, "browserforge", "_browserforge")
@@ -102,6 +115,7 @@ def add_fingerprint(package: Path) -> dict[str, bytes]:
                                  {"__init__.py": ('version("geoip2")', repr(GEOIP2_VERSION))}))
     licenses.update(add_vendored(package, "pyrate_limiter", "pyrate_limiter", {"_version.py": (
         "importlib.metadata.version(__package__ or __name__)", repr(PYRATE_LIMITER_VERSION))}))
+    licenses.update(add_vendored(package, "huey", "huey", HUEY_REPLACE))
     return licenses
 
 
