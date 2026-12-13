@@ -10,7 +10,13 @@ curl_cffi (MIT, lexiforest) sends requests with the TLS and HTTP/2 fingerprint o
   them;
 - the cookies of the browser context, both ways: a cookie the browser got (a Cloudflare
   cf_clearance, a session) goes with the requests, and one the requests get is in the browser;
-- redirects followed as Chrome does (method, cookies at each hop).
+- redirects followed as Chrome does (method, cookies at each hop);
+- an HTTP cache like Chrome's (RFC 9111, private): fresh responses served from it, stale ones
+  revalidated with If-None-Match / If-Modified-Since, fetch()'s cache modes;
+- HTTP/3 as Chrome uses it: HTTP/2 first, then QUIC for an origin that announced h3 in Alt-Svc,
+  with Chrome's QUIC fingerprint, and back to TCP while QUIC fails;
+- with page=, the request is sent by the browser itself (fetch() in that page): its cache, its
+  connections and its cookies, exactly.
 
     from stealthwright.http import Session
 
@@ -24,15 +30,21 @@ Needs the http extra: pip install stealthwright[http]
 
 from __future__ import annotations
 
+import base64
+import copy
+import json as jsonlib
 import re
 import time
 import warnings
+from collections import OrderedDict
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 try:
     from curl_cffi import requests as curl_requests
+    from curl_cffi.const import CurlOpt
     from curl_cffi.requests import impersonate as curl_impersonate
 except ModuleNotFoundError as error:  # pragma: no cover
     if error.name != "curl_cffi":
@@ -47,7 +59,7 @@ warnings.filterwarnings("ignore", message="Extra fingerprints were altered after
 # Playwright.
 warnings.filterwarnings("ignore", message=r"\s*Proactor event loop does not implement add_reader")
 
-__all__ = ["AsyncSession", "Identity", "Session", "impersonate_target"]
+__all__ = ["AltSvc", "AsyncSession", "BrowserResponse", "HttpCache", "Identity", "Session", "impersonate_target"]
 
 REDIRECTS = (301, 302, 303, 307, 308)
 SUPPRESS = "\0suppress"
@@ -57,13 +69,21 @@ NAVIGATION_ACCEPT = ("text/html,application/xhtml+xml,application/xml;q=0.9,imag
 
 # Chrome's header order, measured on its HTTP/2 frames (Chrome 158). "extra" is where the
 # headers of the caller go, as Chrome puts those of a page.
-NAVIGATE_ORDER = ("Cache-Control", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "Upgrade-Insecure-Requests",
+NAVIGATE_ORDER = ("Pragma", "Cache-Control", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "Upgrade-Insecure-Requests",
                   "Content-Type", "extra", "User-Agent", "Origin", "Accept", "Sec-Fetch-Site", "Sec-Fetch-Mode",
                   "Sec-Fetch-User", "Sec-Fetch-Dest", "Referer", "Accept-Encoding", "Accept-Language", "Cookie",
-                  "Priority")
-FETCH_ORDER = ("sec-ch-ua-platform", "User-Agent", "sec-ch-ua", "Content-Type", "extra", "sec-ch-ua-mobile", "Accept",
+                  "If-None-Match", "If-Modified-Since", "Priority")
+FETCH_ORDER = ("Pragma", "Cache-Control", "sec-ch-ua-platform", "User-Agent", "sec-ch-ua", "Content-Type", "extra", "sec-ch-ua-mobile", "Accept",
                "Origin", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Referer", "Accept-Encoding",
-               "Accept-Language", "Cookie", "Priority")
+               "Accept-Language", "Cookie", "If-None-Match", "If-Modified-Since", "Priority")
+# Chrome's QUIC handshake: first packet number 1, no client connection ID, 8-byte server ID
+# (curl's defaults are 0 and 20 bytes). Unused over TCP.
+QUIC_OPTIONS = {CurlOpt.QUIC_CID_LENGTH: "webkit", CurlOpt.QUIC_INITIAL_PACKET_NUMBER: 1}
+HTTP3 = 30  # CURL_HTTP_VERSION_3, as Response.http_version gives it
+# How long a QUIC handshake may take before the request goes over TCP (Chrome races them).
+QUIC_CONNECT_TIMEOUT_MS = 2000
+CACHE_MODES = ("default", "no-store", "reload", "no-cache", "force-cache")
+SAFE_METHODS = ("GET", "HEAD", "OPTIONS", "TRACE")
 # Second-level labels under which registrable domains sit one label deeper (co.uk, com.au...).
 SECOND_LEVELS = {"ac", "co", "com", "edu", "gov", "go", "ne", "net", "or", "org"}
 
@@ -280,6 +300,345 @@ def _to_context_cookies(cookies: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[st
     return add, remove
 
 
+# --- HTTP cache ----------------------------------------------------------------------------------
+
+# Statuses a response may be cached for without an explicit lifetime (RFC 9110 15.1).
+HEURISTIC_STATUSES = {200, 203, 204, 300, 301, 308, 404, 405, 410, 414, 501}
+# Headers a 304 does not update (RFC 9111 3.2), and those the cache never keeps (as Chrome).
+NOT_UPDATED = {"content-length", "content-encoding", "transfer-encoding", "content-range", "set-cookie"}
+
+
+def _directives(values: Sequence[Optional[str]]) -> Dict[str, Optional[str]]:
+    """Cache-Control directives, by lowercase name."""
+    directives: Dict[str, Optional[str]] = {}
+    for value in values:
+        for part in (value or "").split(","):
+            name, has_argument, argument = part.strip().partition("=")
+            if name:
+                directives[name.lower()] = argument.strip().strip('"') if has_argument else None
+    return directives
+
+
+def _seconds(value: Optional[str]) -> Optional[int]:
+    try:
+        return max(0, int(value)) if value is not None else None
+    except ValueError:
+        return None
+
+
+def _http_date(value: Optional[str]) -> Optional[float]:
+    try:
+        parsed = parsedate_to_datetime(value) if value else None
+    except (TypeError, ValueError, IndexError):
+        return None
+    if parsed is None:
+        return None
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def _first(headers: Any, name: str) -> Optional[str]:
+    """A single-valued header (curl_cffi joins repeated ones with commas)."""
+    values = headers.get_list(name)
+    return values[0] if values else None
+
+
+def _cache_key(url: str) -> str:
+    parts = urlsplit(url.split("#")[0])
+    return parts._replace(path=parts.path or "/").geturl()
+
+
+def _header(headers: Mapping[str, Optional[str]], name: str) -> Optional[str]:
+    return next((value for key, value in headers.items() if key.lower() == name), None)
+
+
+class CacheEntry:
+    """A stored response, with what the freshness computation needs (RFC 9111 4.2)."""
+
+    def __init__(self, response: Any, vary: Dict[str, Optional[str]], request_time: float, response_time: float):
+        self.response = response
+        self.vary = vary
+        self.request_time = request_time
+        self.response_time = response_time
+
+    @property
+    def size(self) -> int:
+        return len(self.response.content or b"") + 64 * len(self.response.headers)
+
+    def lifetime(self) -> float:
+        headers = self.response.headers
+        directives = _directives(headers.get_list("cache-control"))
+        max_age = _seconds(directives.get("max-age")) if "max-age" in directives else None
+        if max_age is not None:
+            return max_age
+        date = _http_date(_first(headers, "date")) or self.response_time
+        if "expires" in headers:
+            expires = _http_date(_first(headers, "expires"))
+            return max(0.0, expires - date) if expires is not None else 0.0
+        modified = _http_date(_first(headers, "last-modified"))
+        if modified is not None and self.response.status_code in HEURISTIC_STATUSES:
+            return max(0.0, (date - modified) / 10)
+        return 0.0
+
+    def age(self, now: Optional[float] = None) -> float:
+        headers = self.response.headers
+        date = _http_date(_first(headers, "date")) or self.response_time
+        apparent = max(0.0, self.response_time - date)
+        corrected = (_seconds(_first(headers, "age")) or 0) + (self.response_time - self.request_time)
+        return max(apparent, corrected) + ((now or time.time()) - self.response_time)
+
+    def fresh(self, now: Optional[float] = None) -> bool:
+        if "no-cache" in _directives(self.response.headers.get_list("cache-control")):
+            return False
+        return self.lifetime() > self.age(now)
+
+    def validators(self) -> Dict[str, str]:
+        """The headers of a conditional request for this response."""
+        headers = self.response.headers
+        found = {"If-None-Match": _first(headers, "etag"), "If-Modified-Since": _first(headers, "last-modified")}
+        return {name: value for name, value in found.items() if value}
+
+    def matches(self, request_headers: Mapping[str, Optional[str]]) -> bool:
+        normalize = lambda value: " ".join(value.split()) if value else None  # noqa: E731
+        return all(normalize(_header(request_headers, name)) == normalize(value) for name, value in self.vary.items())
+
+
+class HttpCache:
+    """An HTTP cache as Chrome's (private, RFC 9111), in memory, least recently used out.
+
+    One cache can serve several sessions: Session(context, cache=shared_cache).
+    """
+
+    def __init__(self, max_bytes: int = 64 * 1024 * 1024):
+        self.max_bytes = max_bytes
+        self._entries: "OrderedDict[str, List[CacheEntry]]" = OrderedDict()
+
+    def __len__(self) -> int:
+        return sum(len(variants) for variants in self._entries.values())
+
+    @property
+    def size(self) -> int:
+        return sum(entry.size for variants in self._entries.values() for entry in variants)
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def get(self, url: str, request_headers: Mapping[str, Optional[str]]) -> Optional[CacheEntry]:
+        key = _cache_key(url)
+        for entry in self._entries.get(key, ()):
+            if entry.matches(request_headers):
+                self._entries.move_to_end(key)
+                return entry
+        return None
+
+    def store(self, url: str, request_headers: Mapping[str, Optional[str]], response: Any,
+              request_time: float, response_time: Optional[float] = None) -> Optional[CacheEntry]:
+        """Keep a response to a GET if HTTP lets a private cache keep it."""
+        headers = response.headers
+        response_directives = _directives(headers.get_list("cache-control"))
+        if "no-store" in response_directives or "no-store" in _directives([_header(request_headers, "cache-control")]):
+            return None
+        status = response.status_code
+        explicit = "max-age" in response_directives or "expires" in headers
+        if not (status in HEURISTIC_STATUSES or (explicit and status in (302, 307))):
+            return None
+        vary_names = [name.strip().lower() for value in headers.get_list("vary") for name in (value or "").split(",")
+                      if name.strip()]
+        if "*" in vary_names:
+            return None
+        kept = copy.copy(response)
+        kept.curl = None
+        kept.history = []
+        kept.headers = curl_requests.Headers([(k, v) for k, v in headers.multi_items() if k.lower() != "set-cookie"])
+        entry = CacheEntry(kept, {name: _header(request_headers, name) for name in vary_names}, request_time,
+                           response_time or time.time())
+        if entry.lifetime() <= 0 and not entry.validators():
+            return None  # neither fresh nor revalidable: of no use
+        if entry.size > self.max_bytes:
+            return None
+        key = _cache_key(url)
+        variants = [old for old in self._entries.pop(key, []) if old.vary != entry.vary]
+        self._entries[key] = [entry, *variants]
+        while self.size > self.max_bytes and len(self._entries) > 1:
+            self._entries.popitem(last=False)
+        return entry
+
+    def freshen(self, entry: CacheEntry, not_modified: Any, request_time: float) -> Any:
+        """The stored response, with the headers of a 304 (RFC 9111 4.3.4)."""
+        updated = {name.lower() for name, _ in not_modified.headers.multi_items()} - NOT_UPDATED
+        merged = [(k, v) for k, v in entry.response.headers.multi_items() if k.lower() not in updated]
+        merged += [(k, v) for k, v in not_modified.headers.multi_items() if k.lower() in updated]
+        entry.response.headers = curl_requests.Headers(merged)
+        entry.request_time, entry.response_time = request_time, time.time()
+        response = self.serve(entry)
+        response.revalidated = True
+        response.http_version = not_modified.http_version
+        return response
+
+    def serve(self, entry: CacheEntry) -> Any:
+        response = copy.copy(entry.response)
+        response.headers = curl_requests.Headers(entry.response.headers.multi_items())
+        response.history = []
+        response.from_cache = True
+        response.revalidated = False
+        return response
+
+    def invalidate(self, url: str, response: Any = None) -> None:
+        """Forget url after an unsafe request to it, and the same-origin Location / Content-Location."""
+        urls = [url]
+        for name in ("location", "content-location"):
+            target = response.headers.get(name) if response is not None else None
+            if target:
+                target = urljoin(url, target)
+                if _origin(target) == _origin(url):
+                    urls.append(target)
+        for target in urls:
+            self._entries.pop(_cache_key(target), None)
+
+
+# --- HTTP/3 --------------------------------------------------------------------------------------
+
+def parse_alt_svc(value: str) -> Optional[List[Tuple[str, str, int, int]]]:
+    """An Alt-Svc header as (protocol, host, port, max age) alternatives; None for "clear"."""
+    if value.strip().lower() == "clear":
+        return None
+    alternatives = []
+    for item in re.findall(r'(?:[^,"]|"[^"]*")+', value):
+        found = re.match(r'\s*([^=\s;]+)\s*=\s*"([^"]*)"(.*)', item)
+        if not found:
+            continue
+        protocol, authority, parameters = found.groups()
+        host, _, port = authority.rpartition(":")
+        if not port.isdigit():
+            continue
+        max_age = re.search(r';\s*ma\s*=\s*"?(\d+)', parameters)
+        alternatives.append((protocol, host.strip("[]"), int(port), int(max_age.group(1)) if max_age else 86400))
+    return alternatives
+
+
+class AltSvc:
+    """The origins that announced HTTP/3, as Chrome remembers them (Alt-Svc, RFC 7838).
+
+    An origin whose QUIC connection failed is left on TCP for 5 minutes, then 10, 20... One
+    AltSvc can serve several sessions.
+    """
+
+    BROKEN = 300.0
+
+    def __init__(self):
+        self._h3: Dict[Tuple[str, int], float] = {}
+        self._broken: Dict[Tuple[str, int], Tuple[float, int]] = {}
+
+    @staticmethod
+    def _key(url: str) -> Tuple[str, int]:
+        parts = urlsplit(url)
+        return (parts.hostname or "").lower(), parts.port or 443
+
+    def update(self, url: str, header: Optional[str]) -> None:
+        if not header or urlsplit(url).scheme != "https":
+            return
+        key = self._key(url)
+        alternatives = parse_alt_svc(header)
+        for protocol, host, port, max_age in alternatives or ():
+            # curl reaches QUIC on the port of the URL: an alternative on another host or port
+            # stays unused.
+            if protocol == "h3" and host.lower() in ("", key[0]) and port == key[1]:
+                self._h3[key] = time.time() + max_age
+                return
+        self._h3.pop(key, None)  # a new header replaces the alternatives
+
+    def h3(self, url: str) -> bool:
+        """Whether a request to url goes over HTTP/3."""
+        key, now = self._key(url), time.time()
+        if self._h3.get(key, 0) <= now:
+            return False
+        return self._broken.get(key, (0.0, 0))[0] <= now
+
+    def broken(self, url: str) -> None:
+        key = self._key(url)
+        count = self._broken.get(key, (0.0, 0))[1] + 1
+        self._broken[key] = (time.time() + self.BROKEN * 2 ** (count - 1), count)
+
+    def worked(self, url: str) -> None:
+        self._broken.pop(self._key(url), None)
+
+
+# --- requests sent by the browser ----------------------------------------------------------------
+
+FETCH_SCRIPT = """async ([url, init, text, bytes]) => {
+  if (bytes !== null) init.body = Uint8Array.from(atob(bytes), c => c.charCodeAt(0));
+  else if (text !== null) init.body = text;
+  const response = await fetch(url, init);
+  const body = new Uint8Array(await response.arrayBuffer());
+  let binary = '';
+  for (let i = 0; i < body.length; i += 0x8000) binary += String.fromCharCode.apply(null, body.subarray(i, i + 0x8000));
+  return {url: response.url, status: response.status, reason: response.statusText, headers: [...response.headers],
+          body: btoa(binary), redirected: response.redirected};
+}"""
+
+
+class BrowserResponse:
+    """The response to a request sent by the browser (Session.request(..., page=page)).
+
+    fetch() runs in the isolated world: the page's scripts do not see it (neither their own
+    fetch hooks nor Resource Timing). Its headers are those fetch() shows: without Set-Cookie,
+    and for another origin only those CORS exposes.
+    """
+
+    def __init__(self, result: Mapping[str, Any]):
+        self.url = result["url"]
+        self.status_code = result["status"]
+        self.reason = result["reason"]
+        self.ok = 0 < self.status_code < 400
+        self.headers = curl_requests.Headers([tuple(pair) for pair in result["headers"]])
+        self.content = base64.b64decode(result["body"])
+        self.redirected = result["redirected"]
+        self.history: List[Any] = []
+
+    @property
+    def encoding(self) -> str:
+        found = re.search(r"charset=([\w.-]+)", self.headers.get("content-type") or "")
+        return found.group(1) if found else "utf-8"
+
+    @property
+    def text(self) -> str:
+        return self.content.decode(self.encoding, errors="replace")
+
+    def json(self, **kwargs: Any) -> Any:
+        return jsonlib.loads(self.content, **kwargs)
+
+    def raise_for_status(self) -> None:
+        if not self.ok:
+            raise curl_requests.exceptions.HTTPError(f"HTTP Error {self.status_code}: {self.reason}", 0, self)
+
+    def __repr__(self):
+        return f"<BrowserResponse [{self.status_code}]>"
+
+
+def _fetch_arguments(method: str, url: str, data: Any, json: Any, content: Any, headers: Optional[Mapping[str, str]],
+                     referer: Optional[str], cache: str, allow_redirects: bool) -> List[Any]:
+    init: Dict[str, Any] = {"method": method, "headers": dict(headers or {}), "credentials": "include",
+                            "cache": cache, "redirect": "follow" if allow_redirects else "manual"}
+    if referer:
+        init["referrer"] = referer
+    has_type = any(name.lower() == "content-type" for name in init["headers"])
+    text = raw = None
+    if json is not None:
+        text = jsonlib.dumps(json, separators=(",", ":"))
+        if not has_type:
+            init["headers"]["Content-Type"] = "application/json"
+    elif isinstance(data, (dict, list, tuple)):
+        text = urlencode(data, doseq=True)
+        if not has_type:
+            init["headers"]["Content-Type"] = "application/x-www-form-urlencoded"
+    else:
+        body = data if data is not None else content
+        if isinstance(body, str):
+            text = body
+        elif body is not None:
+            raw = base64.b64encode(bytes(body)).decode("ascii")
+    return [url, init, text, raw]
+
+
 # --- the session -------------------------------------------------------------------------------
 
 def _proxy_url(proxy: Union[str, Mapping[str, str], None]) -> Optional[str]:
@@ -295,19 +654,58 @@ def _proxy_url(proxy: Union[str, Mapping[str, str], None]) -> Optional[str]:
     return server
 
 
+def _with_params(url: str, params: Any) -> str:
+    if not params:
+        return url
+    if isinstance(params, bytes):
+        query = params.decode()
+    elif isinstance(params, str):
+        query = params
+    else:
+        query = urlencode(params, doseq=True)
+    parts = urlsplit(url)
+    return parts._replace(query=f"{parts.query}&{query}" if parts.query else query).geturl()
+
+
 class _Base:
-    def __init__(self, identity: Optional[Identity], fingerprint: Any, impersonate: Optional[str]):
+    def __init__(self, identity: Optional[Identity], fingerprint: Any, impersonate: Optional[str], proxy: Any,
+                 cache: Union[bool, HttpCache, None], http3: bool, alt_svc: Optional[AltSvc]):
         if identity is None and fingerprint is not None:
             identity = Identity.from_fingerprint(fingerprint)
         self.identity = identity
         self._impersonate = impersonate
+        self.cache = HttpCache() if cache is True else (cache if isinstance(cache, HttpCache) else None)
+        self.alt_svc = alt_svc if alt_svc is not None else AltSvc()
+        self.http3 = bool(http3) and proxy is None  # Chrome leaves QUIC off behind a proxy
 
     @property
     def impersonate(self) -> str:
         return self._impersonate or impersonate_target(self.identity.user_agent)
 
+    def _curl_arguments(self, proxy: Any, options: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """curl_cffi Session arguments: for TCP, and for QUIC (its own connections, so that the
+        TCP ones stay for the requests that go back to TCP, as in Chrome)."""
+        tcp = {"impersonate": self.impersonate, "proxy": _proxy_url(proxy), "default_headers": False,
+               "discard_cookies": True, "allow_redirects": False, **options}
+        quic = {**tcp, "curl_options": {**QUIC_OPTIONS, CurlOpt.CONNECTTIMEOUT_MS: QUIC_CONNECT_TIMEOUT_MS,
+                                        **(options.get("curl_options") or {})}}
+        return tcp, quic
+
+    @staticmethod
+    def _quic_failed(error: Exception, method: str) -> bool:
+        """Whether a request over QUIC failed before the server could act on it."""
+        code = int(getattr(error, "code", 0) or 0)
+        if code in (7, 35, 96):  # could not connect, TLS handshake, QUIC connect error
+            return True
+        if code == 28:
+            return "Connection timed out" in str(error)
+        if code == 56:  # the port refused the datagrams (ICMP): no QUIC server there
+            return "QUIC" in str(error) and ("10054" in str(error) or "refused" in str(error).lower())
+        return code == 95 and method in SAFE_METHODS  # HTTP/3 layer error
+
     def _headers(self, method: str, url: str, mode: str, referer: Optional[str], content_type: Optional[str],
-                 extra: Optional[Mapping[str, str]], cookies: Optional[str], redirected_site: Optional[str]) -> Dict[str, str]:
+                 extra: Optional[Mapping[str, str]], cookies: Optional[str], redirected_site: Optional[str],
+                 cache: str = "default", conditional: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
         identity, navigate = self.identity, mode == "navigate"
         values: Dict[str, Optional[str]] = {
             "sec-ch-ua": identity.sec_ch_ua or None,
@@ -330,6 +728,12 @@ class _Base:
             values["Sec-Fetch-User"] = "?1"
             if method not in ("GET", "HEAD"):
                 values["Cache-Control"] = "max-age=0"
+        # The headers Chrome adds for fetch()'s cache modes (and a reload: mode "no-cache").
+        if cache in ("reload", "no-store"):
+            values["Pragma"] = values["Cache-Control"] = "no-cache"
+        elif cache == "no-cache":
+            values["Cache-Control"] = "max-age=0"
+        values.update(conditional or {})
         if referer and (method not in ("GET", "HEAD") or (not navigate and _origin(url) != _origin(referer))):
             values["Origin"] = _origin(referer)
         known = {name.lower(): name for name in values}
@@ -366,55 +770,126 @@ class _Base:
         return None
 
     @staticmethod
-    def _order(url: str, headers: Dict[str, Optional[str]], options: Dict[str, Any]) -> Dict[str, Any]:
-        """curl-impersonate sorts the headers in its own order: give it Chrome's (with the
-        Content-Length curl adds, first as in Chrome).
+    def _policy(cache: str, headers: Optional[Mapping[str, str]]) -> str:
+        """How the cache serves a request: its cache mode, or what the caller's headers ask."""
+        if cache not in CACHE_MODES:
+            raise ValueError(f"cache must be one of {', '.join(CACHE_MODES)}")
+        if cache != "default" or not headers:
+            return cache
+        names = {name.lower() for name in headers}
+        if names & {"if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range", "range"}:
+            return "no-store"  # the caller validates: the cache stays out (Fetch, Chrome)
+        directives = _directives([v for k, v in headers.items() if k.lower() in ("cache-control", "pragma")])
+        if "no-store" in directives:
+            return "no-store"
+        if "no-cache" in directives:
+            return "reload"
+        if directives.get("max-age") == "0":
+            return "no-cache"
+        return cache
 
-        Over plain http Chrome speaks HTTP/1.1 (curl would offer an h2c upgrade), says
-        Connection: keep-alive after Host, and sends no Priority.
+    def _lookup(self, method: str, url: str, headers: Mapping[str, Optional[str]], policy: str,
+                options: Mapping[str, Any]) -> Tuple[Optional[CacheEntry], Optional[Dict[str, str]]]:
+        """The cached response for a request, and the validators when it must be revalidated."""
+        if (self.cache is None or method != "GET" or policy in ("reload", "no-store")
+                or options.get("stream") or options.get("content_callback")):
+            return None, None
+        entry = self.cache.get(url, headers)
+        if entry is None:
+            return None, None
+        if policy == "force-cache" or (policy == "default" and entry.fresh()):
+            return entry, None
+        validators = entry.validators()
+        return (entry, validators) if validators else (None, None)
+
+    def _send_options(self, url: str, headers: Dict[str, Optional[str]], options: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+        """curl's options for a request, and whether it goes over HTTP/3.
+
+        curl-impersonate sorts the headers in its own order: give it Chrome's (with the
+        Content-Length curl adds, first as in Chrome). Chrome says Connection: keep-alive over
+        HTTP/1.1 (curl leaves it out of HTTP/2 and HTTP/3, and Priority out of HTTP/1.1). Over
+        plain http Chrome speaks HTTP/1.1 (curl would offer an h2c upgrade); over https, HTTP/3
+        once the origin announced it.
         """
         options = dict(options)
+        h3 = False
         if urlsplit(url).scheme == "http":
             options.setdefault("http_version", "v1")
             headers.pop("Priority", None)
-            headers = {"Connection": "keep-alive", **headers}
+        elif self.http3 and "http_version" not in options and self.alt_svc.h3(url):
+            options["http_version"] = "v3only"
+            h3 = True
+        headers = {"Connection": "keep-alive", **headers}
         order = ",".join(["host", "connection", "content-length",
                           *(name.lower() for name, value in headers.items() if value is not None and name != "Connection")])
         extra = options.pop("extra_fp", None) or {}
         if not isinstance(extra, dict):
             extra = dict(vars(extra))
-        return {**options, "headers": headers, "extra_fp": {**extra, "header_order": order}}
+        return {**options, "headers": headers, "extra_fp": {**extra, "header_order": order}}, h3
+
+    def _finish(self, method: str, url: str, headers: Mapping[str, Optional[str]], response: Any,
+                entry: Optional[CacheEntry], request_time: float, h3: bool, policy: str, options: Mapping[str, Any]) -> Any:
+        """Alt-Svc and the cache after a response from the network."""
+        response.from_cache = response.revalidated = False
+        if h3 and response.http_version == HTTP3:
+            self.alt_svc.worked(url)
+        self.alt_svc.update(url, response.headers.get("alt-svc"))
+        if self.cache is None:
+            return response
+        if entry is not None and response.status_code == 304:
+            return self.cache.freshen(entry, response, request_time)
+        if method == "GET":
+            if policy != "no-store" and not options.get("stream") and not options.get("content_callback"):
+                self.cache.store(url, headers, response, request_time)
+        elif method not in SAFE_METHODS and response.status_code < 400:
+            self.cache.invalidate(url, response)
+        return response
+
+    def _redirect_site(self, site: Optional[str], url: str, referer: Optional[str], response: Any) -> str:
+        # A redirect keeps the most cross-site value of the chain.
+        if not referer:
+            return site or "none"
+        hop_site = fetch_site(urljoin(response.url or url, response.headers["location"]), response.url or url)
+        return max(site or fetch_site(url, referer), hop_site, key=["none", "same-origin", "same-site", "cross-site"].index)
 
     @staticmethod
-    def _next(method: str, response: Any, data: Any, json: Any, content: Any):
-        url = urljoin(response.url, response.headers["location"])
+    def _next(method: str, url: str, response: Any, data: Any, json: Any, content: Any):
+        url = urljoin(response.url or url, response.headers["location"])
         if response.status_code == 303 or (response.status_code in (301, 302) and method == "POST"):
             return ("GET" if method != "HEAD" else "HEAD"), url, None, None, None
         return method, url, data, json, content
 
 
-class Session(_Base):
-    """Requests with the browser's TLS fingerprint, headers and cookies.
-
-    context: a browser context (sync API) whose cookies and headers the requests share. Its
-    headers are read once, from a page opened and closed on an address that never leaves the
-    browser. fingerprint: a stealthwright.fingerprint fingerprint, whose headers win over the
-    context's. Without context the cookies stay in the session (session.cookies).
+SESSION_DOC = """
+    context: a browser context whose cookies and headers the requests share. Its headers are
+    read once, from a page opened and closed on an address that never leaves the browser.
+    fingerprint: a stealthwright.fingerprint fingerprint, whose headers win over the context's.
+    Without context the cookies stay in the session (session.cookies).
     proxy: "http://user:pass@host:port", "socks5://host:port", or a launch() proxy dict.
+    cache: True (an HTTP cache of the session), False, or an HttpCache shared by sessions.
+    http3: HTTP/3 for the origins that announce it (off behind a proxy, as in Chrome).
+    alt_svc: an AltSvc shared by sessions.
     Other keyword arguments go to curl_cffi's Session (timeout, verify...).
-    """
+"""
+
+
+class Session(_Base):
+    __doc__ = "Requests with the browser's TLS fingerprint, headers, cookies and HTTP cache.\n" + SESSION_DOC
 
     def __init__(self, context: Any = None, *, fingerprint: Any = None, identity: Optional[Identity] = None,
-                 proxy: Union[str, Mapping[str, str], None] = None, impersonate: Optional[str] = None, **options: Any):
+                 proxy: Union[str, Mapping[str, str], None] = None, impersonate: Optional[str] = None,
+                 cache: Union[bool, HttpCache, None] = True, http3: bool = True, alt_svc: Optional[AltSvc] = None,
+                 **options: Any):
         if identity is None and fingerprint is None:
             if context is None:
                 raise ValueError("Session needs a browser context, a fingerprint or an identity")
             identity = self._probe(context)
-        super().__init__(identity, fingerprint, impersonate)
+        super().__init__(identity, fingerprint, impersonate, proxy, cache, http3, alt_svc)
         self.context = context
         self.cookies = CookieJar()
-        self.curl = curl_requests.Session(impersonate=self.impersonate, proxy=_proxy_url(proxy), default_headers=False,
-                                          discard_cookies=True, allow_redirects=False, **options)
+        tcp, self._quic_arguments = self._curl_arguments(proxy, options)
+        self.curl = curl_requests.Session(**tcp)
+        self.quic: Optional[Any] = None  # created for the first origin over HTTP/3
 
     @staticmethod
     def _probe(context: Any) -> Identity:
@@ -446,34 +921,65 @@ class Session(_Base):
         for cookie in remove:
             self.context.clear_cookies(name=cookie["name"], domain=cookie["domain"], path=cookie["path"])
 
+    def _send(self, method: str, url: str, headers: Dict[str, Optional[str]], options: Dict[str, Any], **body: Any):
+        send, h3 = self._send_options(url, headers, options)
+        if not h3:
+            return self.curl.request(method, url, **body, **send), False
+        if self.quic is None:
+            self.quic = curl_requests.Session(**self._quic_arguments)
+        try:
+            return self.quic.request(method, url, **body, **send), True
+        except curl_requests.exceptions.RequestException as error:
+            if not self._quic_failed(error, method):
+                raise
+        self.alt_svc.broken(url)  # as Chrome: back to TCP, on the connection already open
+        send, _ = self._send_options(url, headers, options)
+        return self.curl.request(method, url, **body, **send), False
+
     def request(self, method: str, url: str, *, params: Any = None, data: Any = None, json: Any = None, content: Any = None,
                 headers: Optional[Mapping[str, str]] = None, mode: Optional[str] = None, referer: Optional[str] = None,
-                allow_redirects: bool = True, max_redirects: int = 20, **options: Any):
+                cache: str = "default", page: Any = None, allow_redirects: bool = True, max_redirects: int = 20,
+                **options: Any):
         """A request; mode is "navigate" (as a typed URL, a link or a form) or "fetch" (as fetch()).
 
         By default GET navigates and the other methods fetch. referer is the page the request
         comes from (Sec-Fetch-Site, Referer and Origin follow it); None for a typed URL.
+        cache is a fetch() cache mode: default, no-store, reload, no-cache (a reload), force-cache.
+        page: send it from this page with the browser's own fetch() (its cache, connections and
+        cookies; the page's origin and CORS apply); the response is a BrowserResponse.
         """
         method = method.upper()
+        url = _with_params(url, params)
+        if page is not None:
+            if mode == "navigate":
+                raise ValueError("page= sends fetch() requests: mode='navigate' is not possible")
+            self._policy(cache, headers)
+            return BrowserResponse(page.evaluate(FETCH_SCRIPT, _fetch_arguments(
+                method, url, data, json, content, headers, referer, cache, allow_redirects)))
         mode = mode or ("navigate" if method == "GET" else "fetch")
         content_type = self._content_type(data, json, content, headers)
+        policy = self._policy(cache, headers)
         history = []
         site = None
         for _ in range(max_redirects + 1):
-            request_headers = self._headers(method, url, mode, referer, content_type,
-                                            headers, self._cookies_for(url), site)
-            response = self.curl.request(method, url, params=params, data=data, json=json, content=content,
-                                         **self._order(url, request_headers, options))
-            params = None
-            self._store(response.url, response)
+            cookies = self._cookies_for(url)
+            request_headers = self._headers(method, url, mode, referer, content_type, headers, cookies, site, cache)
+            entry, conditional = self._lookup(method, url, request_headers, policy, options)
+            if entry is not None and conditional is None:
+                response = self.cache.serve(entry)  # type: ignore[union-attr]
+            else:
+                if conditional:
+                    request_headers = self._headers(method, url, mode, referer, content_type, headers, cookies, site,
+                                                    cache, conditional)
+                request_time = time.time()
+                response, h3 = self._send(method, url, request_headers, options, data=data, json=json, content=content)
+                self._store(url, response)
+                response = self._finish(method, url, request_headers, response, entry, request_time, h3, policy, options)
             if not allow_redirects or response.status_code not in REDIRECTS or "location" not in response.headers:
                 break
             history.append(response)
-            # A redirect keeps the most cross-site value of the chain.
-            hop_site = fetch_site(urljoin(response.url, response.headers["location"]), response.url)
-            site = max((site or fetch_site(url, referer)), hop_site,
-                       key=["none", "same-origin", "same-site", "cross-site"].index) if referer else (site or "none")
-            method, url, data, json, content = self._next(method, response, data, json, content)
+            site = self._redirect_site(site, url, referer, response)
+            method, url, data, json, content = self._next(method, url, response, data, json, content)
         else:
             raise curl_requests.exceptions.TooManyRedirects(f"More than {max_redirects} redirects")
         response.history = history
@@ -502,6 +1008,8 @@ class Session(_Base):
 
     def close(self) -> None:
         self.curl.close()
+        if self.quic is not None:
+            self.quic.close()
 
     def __enter__(self):
         return self
@@ -511,17 +1019,20 @@ class Session(_Base):
 
 
 class AsyncSession(_Base):
-    """Session for the async API: AsyncSession.create(context, ...) (the probe is awaited)."""
+    __doc__ = "Session for the async API: AsyncSession.create(context, ...) (the probe is awaited).\n" + SESSION_DOC
 
     def __init__(self, context: Any = None, *, fingerprint: Any = None, identity: Optional[Identity] = None,
-                 proxy: Union[str, Mapping[str, str], None] = None, impersonate: Optional[str] = None, **options: Any):
+                 proxy: Union[str, Mapping[str, str], None] = None, impersonate: Optional[str] = None,
+                 cache: Union[bool, HttpCache, None] = True, http3: bool = True, alt_svc: Optional[AltSvc] = None,
+                 **options: Any):
         if identity is None and fingerprint is None:
             raise ValueError("Use await AsyncSession.create(context) to read the headers of a context")
-        super().__init__(identity, fingerprint, impersonate)
+        super().__init__(identity, fingerprint, impersonate, proxy, cache, http3, alt_svc)
         self.context = context
         self.cookies = CookieJar()
-        self.curl = curl_requests.AsyncSession(impersonate=self.impersonate, proxy=_proxy_url(proxy), default_headers=False,
-                                               discard_cookies=True, allow_redirects=False, **options)
+        tcp, self._quic_arguments = self._curl_arguments(proxy, options)
+        self.curl = curl_requests.AsyncSession(**tcp)
+        self.quic: Optional[Any] = None
 
     @classmethod
     async def create(cls, context: Any = None, *, fingerprint: Any = None, **kwargs: Any) -> "AsyncSession":
@@ -559,28 +1070,57 @@ class AsyncSession(_Base):
         for cookie in remove:
             await self.context.clear_cookies(name=cookie["name"], domain=cookie["domain"], path=cookie["path"])
 
+    async def _send(self, method: str, url: str, headers: Dict[str, Optional[str]], options: Dict[str, Any], **body: Any):
+        send, h3 = self._send_options(url, headers, options)
+        if not h3:
+            return await self.curl.request(method, url, **body, **send), False
+        if self.quic is None:
+            self.quic = curl_requests.AsyncSession(**self._quic_arguments)
+        try:
+            return await self.quic.request(method, url, **body, **send), True
+        except curl_requests.exceptions.RequestException as error:
+            if not self._quic_failed(error, method):
+                raise
+        self.alt_svc.broken(url)
+        send, _ = self._send_options(url, headers, options)
+        return await self.curl.request(method, url, **body, **send), False
+
     async def request(self, method: str, url: str, *, params: Any = None, data: Any = None, json: Any = None,
                       content: Any = None, headers: Optional[Mapping[str, str]] = None, mode: Optional[str] = None,
-                      referer: Optional[str] = None, allow_redirects: bool = True, max_redirects: int = 20, **options: Any):
+                      referer: Optional[str] = None, cache: str = "default", page: Any = None,
+                      allow_redirects: bool = True, max_redirects: int = 20, **options: Any):
         method = method.upper()
+        url = _with_params(url, params)
+        if page is not None:
+            if mode == "navigate":
+                raise ValueError("page= sends fetch() requests: mode='navigate' is not possible")
+            self._policy(cache, headers)
+            return BrowserResponse(await page.evaluate(FETCH_SCRIPT, _fetch_arguments(
+                method, url, data, json, content, headers, referer, cache, allow_redirects)))
         mode = mode or ("navigate" if method == "GET" else "fetch")
         content_type = self._content_type(data, json, content, headers)
+        policy = self._policy(cache, headers)
         history = []
         site = None
         for _ in range(max_redirects + 1):
-            request_headers = self._headers(method, url, mode, referer, content_type,
-                                            headers, await self._cookies_for(url), site)
-            response = await self.curl.request(method, url, params=params, data=data, json=json, content=content,
-                                               **self._order(url, request_headers, options))
-            params = None
-            await self._store(response.url, response)
+            cookies = await self._cookies_for(url)
+            request_headers = self._headers(method, url, mode, referer, content_type, headers, cookies, site, cache)
+            entry, conditional = self._lookup(method, url, request_headers, policy, options)
+            if entry is not None and conditional is None:
+                response = self.cache.serve(entry)  # type: ignore[union-attr]
+            else:
+                if conditional:
+                    request_headers = self._headers(method, url, mode, referer, content_type, headers, cookies, site,
+                                                    cache, conditional)
+                request_time = time.time()
+                response, h3 = await self._send(method, url, request_headers, options, data=data, json=json, content=content)
+                await self._store(url, response)
+                response = self._finish(method, url, request_headers, response, entry, request_time, h3, policy, options)
             if not allow_redirects or response.status_code not in REDIRECTS or "location" not in response.headers:
                 break
             history.append(response)
-            hop_site = fetch_site(urljoin(response.url, response.headers["location"]), response.url)
-            site = max((site or fetch_site(url, referer)), hop_site,
-                       key=["none", "same-origin", "same-site", "cross-site"].index) if referer else (site or "none")
-            method, url, data, json, content = self._next(method, response, data, json, content)
+            site = self._redirect_site(site, url, referer, response)
+            method, url, data, json, content = self._next(method, url, response, data, json, content)
         else:
             raise curl_requests.exceptions.TooManyRedirects(f"More than {max_redirects} redirects")
         response.history = history
@@ -604,8 +1144,13 @@ class AsyncSession(_Base):
     async def head(self, url: str, **kwargs: Any):
         return await self.request("HEAD", url, **kwargs)
 
+    async def options(self, url: str, **kwargs: Any):
+        return await self.request("OPTIONS", url, **kwargs)
+
     async def close(self) -> None:
         await self.curl.close()
+        if self.quic is not None:
+            await self.quic.close()
 
     async def __aenter__(self):
         return self
