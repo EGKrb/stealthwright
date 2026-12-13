@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from conftest import CHANNEL, HEADLESS
+from conftest import CHANNEL, HEADLESS, LINUX
 
 pytest.importorskip("apify_fingerprint_datapoints")
 
@@ -63,7 +63,8 @@ def page(browser):
 def test_machine(real, page, server):
     """The probe reads what the browser really shows."""
     assert "Chrome/" in real.user_agent and "Headless" not in real.user_agent
-    assert real.user_agent_data["fullVersionList"] and real.user_agent_data["platformVersion"]
+    # Chrome leaves platformVersion empty on Linux.
+    assert real.user_agent_data["fullVersionList"] and (real.user_agent_data["platformVersion"] or LINUX)
     assert not any("Headless" in brand["brand"] for brand in real.user_agent_data["brands"])
     assert real.headers["User-Agent"] == real.user_agent
     assert real.headers["Accept"].startswith("text/html")
@@ -214,7 +215,7 @@ def test_shared_worker(page, server, real):
     assert state["timezone"] == TIMEZONE and state["offset"] == 300
     assert state["languages"] == ["de-DE", "de", "en-US", "en"]
     assert state["userAgent"] == real.user_agent
-    assert state["hints"]["platformVersion"] and state["hints"]["fullVersionList"]
+    assert (state["hints"]["platformVersion"] or LINUX) and state["hints"]["fullVersionList"]
     assert not any("Headless" in brand["brand"] for brand in state["hints"]["brands"])
 
 

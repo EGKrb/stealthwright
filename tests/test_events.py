@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from conftest import HEADLESS
+from conftest import HEADLESS, LINUX
 
 PROBE = """() => {
     const best = (fn) => { let r = Infinity; for (let i = 0; i < 7; i++) { const t = performance.now(); fn(); r = Math.min(r, performance.now() - t); } return Math.max(r, 0.05); };
@@ -272,7 +272,8 @@ def test_headless_client_hints(page, server):
         high: await navigator.userAgentData.getHighEntropyValues(['platformVersion', 'fullVersionList', 'architecture', 'bitness']),
     })""", isolated_context=False)
     assert hints["brands"] and not any("Headless" in brand for brand in hints["brands"])
-    assert hints["high"]["platformVersion"] and hints["high"]["architecture"] and hints["high"]["fullVersionList"]
+    # Chrome leaves platformVersion empty on Linux.
+    assert (hints["high"]["platformVersion"] or LINUX) and hints["high"]["architecture"] and hints["high"]["fullVersionList"]
 
 
 @pytest.mark.skipif(not HEADLESS, reason="headless only")
@@ -303,5 +304,5 @@ def test_headless_service_workers(page, server):
     assert worker.evaluate("navigator.userAgent") == page.evaluate("navigator.userAgent", isolated_context=False)
     assert "Headless" not in worker.evaluate("navigator.userAgent")
     hints = worker.evaluate("navigator.userAgentData.getHighEntropyValues(['platformVersion', 'fullVersionList'])")
-    assert hints["platformVersion"] and hints["fullVersionList"]
+    assert (hints["platformVersion"] or LINUX) and hints["fullVersionList"]
     assert not any("Headless" in b["brand"] for b in hints["brands"])

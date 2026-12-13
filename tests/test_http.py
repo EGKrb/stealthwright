@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from conftest import CHANNEL, HEADLESS
+from conftest import CHANNEL, HEADLESS, LINUX
 
 pytest.importorskip("curl_cffi")
 
@@ -725,7 +725,8 @@ def test_cache_partial_like_chrome(stealth, context, ranged, tmp_path, kind):
     from stealthwright import chrome_cache as cc
 
     serve, log = ranged
-    flags = [] if kind == "blockfile" else ["--enable-features=DiskCacheBackendExperiment:backend/simple"]
+    # Chrome's default: block files on Windows and macOS, the simple cache on Linux.
+    flags = [f"--enable-features=DiskCacheBackendExperiment:backend/{kind}"] if kind == "simple" or LINUX else []
     fetch = "([u, r]) => fetch(u, {headers: {Range: r}}).then(async r => [r.status, (await r.arrayBuffer()).byteLength])"
 
     def chrome_run(profile, url, steps):

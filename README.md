@@ -203,27 +203,40 @@ les voit plus, alors qu'elle voit ceux de Playwright d'origine :
 | --- | --- | --- |
 | Firefox : coût de `console.log` | rapport d'environ 40 | environ 5 |
 | Firefox : `navigator.webdriver` | `true` | `false` |
+| Firefox : 400 `history.replaceState()` d'affilée | tous passent | 200 en 10 s, comme Firefox |
+| Firefox : `window.open()` sans clic | ouvre une fenêtre | bloqué, comme Firefox |
 | WebKit : coût de `console.log` | rapport d'environ 58 | environ 1 |
 | WebKit : `navigator.webdriver` | `true` | `false` |
 | WebKit hors macOS : `navigator.platform` | `Win32` avec un user agent de Mac | `MacIntel` |
+| Firefox, WebKit (headless) : viewport par défaut | 1280×720 sur un écran de même taille | la fenêtre du moteur, écran plus grand |
 
 **Firefox.** Juggler, le serveur d'automatisation de Playwright, est du JavaScript rangé dans
 l'archive `omni.ja` du navigateur. Le driver la patche au lancement :
 
 - la console : Juggler écoute chaque appel de console des pages et de leurs workers et l'envoie au
-  driver avec un aperçu de ses arguments. Cet écouteur n'est branché que tant qu'un client écoute
-  `console`, par page et par contexte (les pages créées ensuite le lisent dès leur démarrage) ;
+  processus parent, un message IPC par appel, avec ses arguments en objets distants. Cet écouteur
+  n'est branché que tant qu'un client écoute `console`, par page et par contexte (les pages créées
+  ensuite le lisent dès leur démarrage). Pendant l'écoute, les messages partent par lots (un seul
+  envoi par tour de la boucle d'événements) et avec leur seul texte, comme sous Chromium, sans
+  appeler de code de la page (un objet s'affiche `[object Object]`) : `console.log` coûte alors ce
+  qu'il coûte sans écouteur (rapport de 5 à 12, contre 40 à 180 avec Playwright d'origine).
+  `STEALTHWRIGHT_CONSOLE_ARGS=1` redonne les arguments (`message.args`), pour un coût à peine plus
+  haut (rapport d'environ 10) ;
 - `navigator.webdriver` : le getter C++ du Firefox de Playwright dit toujours `true`. Chaque nouvelle
   fenêtre d'une page (y compris le premier `about:blank` et les iframes) reçoit un getter qui appelle
   l'original, avec les mêmes contrôles du receveur et les mêmes erreurs, puis répond `false`. Exporté
   depuis le contexte privilégié, il a l'air natif : nom `get webdriver`, longueur, `toString`, pile
-  d'erreur sans frame de Juggler.
+  d'erreur sans frame de Juggler ;
+- les préférences : `playwright.cfg`, lu par Firefox à son démarrage, coupe la limite de navigations
+  (rebrowser-bot-detector : `ipcFloodingProtection`), le bloqueur de popups et le refus de verrouiller
+  l'orientation de l'écran. Ces trois lignes sont retirées : Firefox reprend ses valeurs par défaut.
+  `evaluate` de Playwright compte comme un geste de l'utilisateur, il ouvre donc toujours des popups.
 
 L'installation partagée du navigateur n'est pas modifiée (Playwright d'origine s'en sert toujours).
 Au premier lancement de chaque build de Firefox, le driver en fait une copie à côté
 (`ms-playwright/firefox-<révision>/stealthwright-<clé>/`), faite de liens physiques : mêmes fichiers,
-pas d'espace disque, sauf `omni.ja` réécrit (environ une demi-seconde). La clé couvre les patchs et
-l'`omni.ja` d'origine ; une copie périmée est supprimée, et `playwright install` supprime la copie avec
+pas d'espace disque, sauf `omni.ja` et `playwright.cfg` réécrits (environ une demi-seconde). La clé
+couvre les patchs et les fichiers d'origine ; une copie périmée est supprimée, et `playwright install` supprime la copie avec
 la révision. Chaque patch de Juggler doit trouver son texte exactement une fois, sinon le lancement
 échoue avec le nom du fichier : un build de Firefox non prévu n'est jamais lancé à moitié patché. Un
 `executable_path` donné à la main n'est pas patché.
@@ -231,16 +244,27 @@ la révision. Chaque patch de Juggler doit trouver son texte exactement une fois
 **WebKit.** Le navigateur est du code natif, rien n'y est en JavaScript :
 
 - la console : le domaine `Console`, activé par Playwright dès le départ, rend `console.log` environ
-  quarante fois plus cher. Il n'est activé que tant qu'un client écoute `console` ou `pageerror` (WebKit
-  donne les erreurs de page sous forme de messages de console), sur la page, ses frames et ses workers.
-  Activé plus tard sur une session, il renvoie les messages qu'il a gardés : ils arrivent avant sa
-  réponse et sont ignorés ; une nouvelle session (autre processus après une navigation) les garde, comme
-  Playwright ;
-- `navigator.webdriver` : le WebKit de Playwright le met à `true` dans le code natif (page contrôlée par
-  l'automatisation), et aucune commande du protocole ne le change. Le script d'amorçage, exécuté dans
-  chaque nouveau document avant ses scripts, pose un getter qui répond `false` : une fonction liée
-  (`bind`), que JavaScriptCore affiche comme du code natif avec le nom de sa cible
-  (`function webdriver() { [native code] }`), avec le nom et la longueur du getter d'origine ;
+  quarante fois plus cher. Il n'est activé que tant qu'un client écoute `console`, sur la page, ses
+  frames et ses workers. Activé plus tard sur une session, il renvoie les messages qu'il a gardés : ils
+  arrivent avant sa réponse et sont ignorés ; une nouvelle session (autre processus après une
+  navigation) les garde, comme Playwright. Les messages ont leurs arguments, comme dans Playwright ;
+- les erreurs de page : Playwright les lit dans le domaine `Console`, et le débogueur de ce WebKit ne
+  s'arrête jamais sur une exception (la voie de Chromium est fermée). Le script d'amorçage, exécuté
+  dans chaque nouveau document avant ses scripts, écoute `error` et `unhandledrejection` avec les
+  fonctions du document telles qu'elles sont avant tout script de la page (getters d'`ErrorEvent` et
+  de `PromiseRejectionEvent`, `Error.isError`, propriétés de données propres à l'erreur et aux
+  prototypes d'erreur natifs) : aucun code de la page n'est appelé, ni getter ni piège de Proxy. Il
+  envoie l'erreur au driver par un binding à lui, dont il prend et supprime aussitôt la globale. Une
+  erreur coûte un appel natif ; le driver l'ignore tant que personne n'écoute `pageerror`, et
+  reconstruit sinon la même erreur que Playwright (nom, message, pile `at f (url:ligne:colonne)`) ;
+- `navigator.webdriver` : `Playwright.exe` (Windows) marque chaque page comme contrôlée par
+  l'automatisation (`WKPageSetControlledByAutomation(page, true)`), et aucune commande du protocole ne
+  le change. Le driver lance une copie de l'installation en liens physiques, comme pour Firefox, dont
+  `Playwright.exe` importe `WKPageSetAddsVisitedLinks` à la place (même signature, `true` est sa
+  valeur par défaut) : `navigator.webdriver` est le `false` natif du navigateur. Ailleurs, ou avec un
+  `executable_path`, le script d'amorçage pose un getter qui répond `false` quand le natif répond
+  `true` : une fonction liée (`bind`), que JavaScriptCore affiche comme du code natif avec le nom de sa
+  cible, avec le nom et la longueur du getter d'origine ;
 - `navigator.platform` : hors macOS, l'user agent du WebKit de Playwright est celui de Safari sur Mac,
   et la plateforme disait `Win32` ; avec un user agent de Mac, elle dit `MacIntel` (`Page.overridePlatform`).
 
@@ -284,9 +308,9 @@ promesse renvoyée se résout normalement.
 
 ## Limites
 
-- Par défaut, les messages de console n'ont que leur texte : `message.args` est vide, et un objet
-  s'affiche `[object Object]`. Le domaine `Console` ne donne rien de plus, et `Runtime` se mesure
-  (voir `STEALTHWRIGHT_CONSOLE_ARGS=1`, plus haut).
+- Par défaut, les messages de console de Chromium et de Firefox n'ont que leur texte : `message.args`
+  est vide, et un objet s'affiche `[object Object]`. Le domaine `Console` ne donne rien de plus, et
+  `Runtime` se mesure (voir `STEALTHWRIGHT_CONSOLE_ARGS=1`, plus haut). WebKit les a toujours.
 - Les erreurs de page sont lues par le débogueur, avec un écouteur `pageerror` : comme avec le
   domaine `Runtime` de Playwright d'origine, un getter `name` défini sur l'erreur elle-même, ou un
   getter `stack` défini dans son prototype, est appelé, ce que la page peut voir. Les getters
@@ -294,10 +318,11 @@ promesse renvoyée se résout normalement.
   écouteur, rien ne l'est.
 - `STEALTHWRIGHT_KEEP_HEADLESS_USER_AGENT=1` garde l'user agent `HeadlessChrome` d'origine, et
   `STEALTHWRIGHT_KEEP_HEADLESS_SCREEN=1` l'écran, la fenêtre et le viewport 1280×720 de Playwright.
-- En headless, sans viewport explicite, les pages font la taille de la fenêtre (1902×936 sous
-  Windows), et les captures d'écran aussi (barres de défilement exclues). Un viewport de 1280×720
-  sur un écran de même taille est justement ce que les détecteurs repèrent ; passer `viewport=` pour
-  une autre taille.
+- En headless, sans viewport explicite, les pages font la taille de la fenêtre (Chromium 1902×936
+  sous Windows ; Firefox et WebKit prennent la fenêtre par défaut de leur moteur, par exemple
+  1280×683 sur un écran 1366×768 et 1136×548 sur 1920×1080), et les captures d'écran aussi (barres de
+  défilement exclues). Un viewport de 1280×720 sur un écran de même taille est justement ce que les
+  détecteurs repèrent ; passer `viewport=` pour une autre taille.
 - Sans Google Chrome installé (ou avec `channel="chromium"`), le Chromium de Playwright n'a pas la
   marque « Google Chrome » ni Widevine : rebrowser-bot-detector le signale (`useragent`). Installer
   Chrome (`stealthwright install chrome`).
@@ -323,15 +348,20 @@ promesse renvoyée se résout normalement.
   callback curl que curl_cffi ne gère pas lui-même (posé directement sur le handle). Avec l'API
   asynchrone sous Windows, curl_cffi fait tourner ses sockets dans un thread (Playwright a besoin de
   la boucle Proactor).
-- Firefox et WebKit : seuls la console, `navigator.webdriver` et la plateforme de WebKit sont
-  traités ; les messages de console ont leurs arguments, comme dans Playwright (pas de domaine
-  `Runtime` à éviter), mais l'écouteur coûte ce qu'il coûtait. Sous WebKit, écouter `pageerror`
-  active aussi le domaine `Console` (et son coût). Le getter `webdriver` de WebKit, appelé sur un
-  autre objet que `navigator`, répond `false` au lieu de lever une `TypeError`. WebKit hors macOS
-  reste un navigateur rare (polices, GPU et écran de Windows sous un user agent de Mac) : pour la
-  discrétion, préférer Chrome. Patchs vérifiés sous Windows (Firefox 162, WebKit 2405) ; la copie de
-  Firefox sous macOS (`Nightly.app`, dont la signature couvre `omni.ja`) et Linux n'a pas été essayée,
-  et les sites de détection publics n'ont été passés qu'avec Chrome.
+- Firefox et WebKit : seuls la console, les erreurs de page, `navigator.webdriver`, les préférences
+  de Firefox, le viewport par défaut et la plateforme de WebKit sont traités. Sous WebKit, un écouteur
+  `console` coûte encore pendant qu'il est branché (domaine `Console`), et `window.open()` sans clic
+  ouvre une fenêtre (rebrowser-bot-detector le signale en jaune) : le réglage est
+  `JavaScriptCanOpenWindowsAutomatically`, qui vit dans `WebKit2.dll` (le gros fichier partagé par
+  liens physiques), pas dans `Playwright.exe` — la bascule d'import qui corrige `webdriver` n'a donc
+  pas d'équivalent ici, et réécrire `window.open` en JS se verrait. Hors Windows, le getter
+  `webdriver` de WebKit est celui du script d'amorçage : appelé sur un autre objet que `navigator`, il
+  répond `false` au lieu de lever une `TypeError`. WebKit hors macOS reste un navigateur rare, ce
+  qu'aucun patch ne change : moteur de Safari avec les polices, le GPU et l'écran de Windows ou de
+  Linux sous un user agent de Mac. Pour la discrétion, préférer Chrome, puis Firefox. Vérifié sous
+  Windows (Firefox 162, WebKit 2405) et sous Linux (WSL Ubuntu : Chromium et Firefox ; WebKit y
+  demande des bibliothèques système, `install-deps`, non installées). La copie de Firefox sous macOS
+  (`Nightly.app`, dont la signature couvre `omni.ja`) n'a pas été essayée.
 - L'émulation du focus (`Emulation.setFocusEmulationEnabled`) est conservée.
 
 ## Tests
@@ -353,8 +383,18 @@ d'environ 3 avec stealthwright.
 `tests/test_browsers.py` fait de même pour Firefox et WebKit (Playwright d'origine détecté,
 stealthwright non), vérifie que le getter `webdriver` a l'air natif (premier `about:blank`, iframes),
 la console seulement pendant l'écoute (pages, workers, contexte, popups, messages gardés avant
-l'écoute non renvoyés), les erreurs de page, l'absence de globale de binding, `set_content` (aussi
-avec Chromium), la plateforme de WebKit et la copie de Firefox (liens physiques, `omni.ja` à part).
+l'écoute non renvoyés ; sous Firefox, aucun coût mesurable même pendant l'écoute), les arguments avec
+`STEALTHWRIGHT_CONSOLE_ARGS=1`, les erreurs de page (sans coût, mêmes getters touchés que le moteur
+seul, même forme que Playwright), l'absence de globale de binding, `set_content` (aussi avec
+Chromium), les limites d'un navigateur (popups sans clic, flot de navigations, verrouillage de
+l'orientation), le viewport par défaut qui suit la fenêtre en headless (pas le 1280×720 signature sur
+un écran de même taille), la plateforme de WebKit et les copies (liens physiques ; `omni.ja`,
+`playwright.cfg` et `Playwright.exe` à part).
+
+Sous Linux, la suite passe avec le Chromium de Playwright et Firefox
+(`STEALTHWRIGHT_TEST_CHANNEL=chromium`, `-k "not webkit"`). Chrome y laisse `platformVersion` vide, y
+prend sa langue d'affichage dans `LANGUAGE` (le driver la lui donne d'après `--lang`, que seul Windows
+lit) et y utilise par défaut le cache simple : les tests en tiennent compte.
 
 `tests/test_events.py` couvre la console, les erreurs de page (y compris que les domaines `Console` et
 `Debugger` ne coûtent rien tant que personne n'écoute, et que les getters `stack` et `message` propres
@@ -372,6 +412,19 @@ headless : sa section « Worker » lit l'user agent d'un service worker). Playwr
 Mêmes résultats avec une empreinte browserforge appliquée par `stealthwright.fingerprint` (configs
 `stealth-headless-fp` et `stealth-headed-fp`), sans incohérence relevée par CreepJS entre la page et
 ses workers.
+
+Résultats du 2026-12-13 en headless pour Firefox 162 et WebKit 2405 (configs `stealth-headless-firefox`,
+`stealth-headless-webkit` et leurs `stock-`). BrowserScan : « Normal » pour stealthwright, « Robot »
+pour Playwright d'origine. CreepJS : 0 % « headless » pour stealthwright, 33 % pour Playwright
+d'origine. rebrowser-bot-detector :
+- Firefox stealth est entièrement vert ;
+- WebKit stealth n'a plus que le jaune des popups ;
+- Playwright d'origine est en rouge sur `navigatorWebdriver`, `mainWorldExecution` et
+  `exposeFunctionLeak`, plus `ipcFloodingProtection` sous Firefox et `platformMismatch` sous WebKit.
+
+leboncoin.fr (DataDome) charge avec les deux navigateurs stealth, et bloque le WebKit de Playwright
+d'origine (403). Les défis Cloudflare de scrapingcourse.com restent bloqués (403) avec les deux
+navigateurs, stealth ou non : Cloudflare ne les laisse pas passer en headless, quand Chrome passe.
 
 `tests/test_fingerprint.py` vérifie la sonde (valeurs réelles), une empreinte fidèle à la machine
 (user agent, Client Hints, en-têtes, GPU, mémoire, polices, écran réel en fenêtré), le fuseau et les

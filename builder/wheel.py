@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import platform
+import stat
 import sys
 import urllib.request
 import zipfile
@@ -102,8 +103,10 @@ def write_wheel(package_dir: Path, version: str, tag: str, requires: list[str], 
             data = path.read_bytes()
             info = zipfile.ZipInfo(arcname, date_time=(2020, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
-            # Keeps the executable bit of node on Linux and macOS.
-            info.external_attr = (0o755 if path.name in ("node", "xdg-open") else 0o644) << 16
+            # Keeps the executable bit of node on Linux and macOS: pip and uv set it only for an entry
+            # of a Unix system whose mode says a regular file (S_IFREG).
+            info.create_system = 3
+            info.external_attr = (stat.S_IFREG | (0o755 if path.name in ("node", "xdg-open") else 0o644)) << 16
             archive.writestr(info, data)
             record.append(f"{arcname},{_record_hash(data)},{len(data)}")
         for arcname, data in files.items():

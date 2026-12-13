@@ -1,6 +1,7 @@
 import functools
 import http.server
 import os
+import sys
 import threading
 from pathlib import Path
 
@@ -10,6 +11,7 @@ PAGES = Path(__file__).parent
 
 CHANNEL = os.environ.get("STEALTHWRIGHT_TEST_CHANNEL", "chrome")
 HEADLESS = os.environ.get("STEALTHWRIGHT_TEST_HEADED") != "1"
+LINUX = sys.platform.startswith("linux")
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):

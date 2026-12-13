@@ -2,6 +2,7 @@
 configuration, and saves a screenshot and the page text of each.
 
     python experiments/antibot.py OUT_DIR stealth-headless stealth-headed stock-headless ...
+    python experiments/antibot.py OUT_DIR stealth-headless-firefox stock-headless-webkit ...
 """
 import json, re, sys, time
 from pathlib import Path
@@ -25,8 +26,9 @@ def run(config, out, only):
     api = __import__(("stealthwright" if engine == "stealth" else "playwright") + ".sync_api", fromlist=["x"])
     kw = {"isolated_context": False} if engine == "stealth" else {}
     with api.sync_playwright() as p:
-        # stealth-headless-default: no channel (Playwright's own Chromium)
-        launch = {} if "-default" in config else {"channel": "chrome"}
+        # stealth-headless-default: no channel (Playwright's own Chromium); -firefox, -webkit: those
+        browser_name = "firefox" if "-firefox" in config else "webkit" if "-webkit" in config else "chromium"
+        launch = {} if "-default" in config or browser_name != "chromium" else {"channel": "chrome"}
         launch["headless"] = mode == "headless"
         # stealth-headless-fp: a browserforge fingerprint applied by stealthwright.fingerprint
         if "-fp" in config:
@@ -35,7 +37,7 @@ def run(config, out, only):
             (out / f"{config}-fingerprint.json").write_text(fp.dumps(), encoding="utf-8")
             launch = fingerprint.launch_options(fp, **launch)
             print(config, "args", launch["args"], flush=True)
-        browser = p.chromium.launch(**launch)
+        browser = getattr(p, browser_name).launch(**launch)
         context = browser.new_context(no_viewport=True) if mode == "headed" else browser.new_context()
         for name, (url, wait) in SITES.items():
             if only and name not in only:
