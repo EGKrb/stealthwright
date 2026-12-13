@@ -428,6 +428,16 @@ leboncoin.fr (DataDome) charge avec les deux navigateurs stealth, et bloque le W
 d'origine (403). Les défis Cloudflare de scrapingcourse.com restent bloqués (403) avec les deux
 navigateurs, stealth ou non : Cloudflare ne les laisse pas passer en headless, quand Chrome passe.
 
+Les mêmes sites repassés depuis Linux (WSL Ubuntu, headless) : BrowserScan « Normal » pour les deux
+navigateurs stealth, « Robot » pour Playwright d'origine ; leboncoin 200 partout ; Cloudflare 403
+partout. **Firefox stealth y est aussi propre que sous Windows** (CreepJS 0 % « headless »,
+deviceandbrowserinfo « You are human »), contre 33 % et « bot » pour le stock. **WebKit stealth sous
+Linux, en revanche, cache bien `webdriver` et CDP (BrowserScan « Normal », `WebdriverTrue` et
+`HeadlessChrome` à `false`) mais lit encore comme headless** sur CreepJS (33 %, comme le stock) et
+sur deviceandbrowserinfo (`hasInconsistentWorkerValues` → bot) : stealthwright ne traite pas
+l'empreinte headless de WebKit, et ce qui passait sous Windows ne tient pas sous Linux. Raison de plus
+de préférer Chrome puis Firefox, et de ne prendre WebKit que là où il suffit.
+
 `tests/test_fingerprint.py` vérifie la sonde (valeurs réelles), une empreinte fidèle à la machine
 (user agent, Client Hints, en-têtes, GPU, mémoire, polices, écran réel en fenêtré), le fuseau et les
 langues de l'IP d'un proxy, puis l'empreinte appliquée : écran, rapport de pixels et fenêtre, langues,
