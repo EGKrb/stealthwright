@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import email
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -197,16 +198,41 @@ def add_fingerprint(package: Path) -> dict[str, bytes]:
     return licenses
 
 
-def add_mubeng(package: Path, executable: Path) -> dict[str, bytes]:
-    """Puts a compiled mubeng in the package; returns its licenses and those of the Go modules in it."""
-    target = package / "_mubeng" / f"mubeng{executable.suffix if executable.suffix == '.exe' else ''}"
-    target.parent.mkdir()
-    shutil.copyfile(executable, target)
-    licenses = {f"mubeng/{name}": (ROOT / "vendor" / "mubeng" / name).read_bytes() for name in ("LICENSE", "NOTICE")}
+# Of vendor/mubeng, as `git describe` says it upstream.
+MUBENG_VERSION = "v0.23.0-2-g963b14d"
+
+
+def go_platform(platform_tag: str) -> dict[str, str]:
+    """GOOS and GOARCH of a wheel platform tag."""
+    systems = {"win": "windows", "macosx": "darwin", "manylinux": "linux"}
+    system = next((goos for prefix, goos in systems.items() if platform_tag.startswith(prefix)), None)
+    machines = {"amd64": "amd64", "x86_64": "amd64", "arm64": "arm64", "aarch64": "arm64"}
+    machine = next((goarch for suffix, goarch in machines.items() if platform_tag.endswith(suffix)), None)
+    if system is None or machine is None:
+        raise SystemExit(f"mubeng: no Go platform known for {platform_tag}; --no-mubeng builds the wheel without it")
+    return {"GOOS": system, "GOARCH": machine}
+
+
+def add_mubeng(package: Path, platform_tag: str) -> dict[str, bytes]:
+    """Compiles vendor/mubeng into the package; returns its licenses and those of the Go modules in it."""
+    source = ROOT / "vendor" / "mubeng"
+    if shutil.which("go") is None:
+        raise SystemExit("mubeng is compiled with Go, which is not on the PATH: install it from https://go.dev/dl/, "
+                         "or build the wheel without mubeng with --no-mubeng")
+    platform = go_platform(platform_tag)
+    environment = {**os.environ, **platform, "CGO_ENABLED": "0"}
 
     def go(*arguments: str) -> str:
-        return subprocess.run(["go", *arguments], check=True, capture_output=True, encoding="utf-8").stdout
+        # In its directory: go.mod chooses the version of Go.
+        done = subprocess.run(["go", *arguments], cwd=source, env=environment, capture_output=True, encoding="utf-8")
+        if done.returncode:
+            raise SystemExit(f"mubeng: go {arguments[0]} failed\n{done.stderr}")
+        return done.stdout
 
+    executable = package / "_mubeng" / ("mubeng.exe" if platform["GOOS"] == "windows" else "mubeng")
+    go("build", "-trimpath", "-buildvcs=false", "-ldflags", f"-s -w -X github.com/mubeng/mubeng/common.Version={MUBENG_VERSION}",
+       "-o", str(executable), ".")
+    licenses = {f"mubeng/{name}": (source / name).read_bytes() for name in ("LICENSE", "NOTICE")}
     modules = Path(go("env", "GOMODCACHE").strip())
     sources = {"go": Path(go("env", "GOROOT").strip())}
     for line in go("version", "-m", str(executable)).splitlines():
@@ -225,7 +251,7 @@ def add_mubeng(package: Path, executable: Path) -> dict[str, bytes]:
     return licenses
 
 
-def build(source_wheel: Path, out_dir: Path, cache: Path = ROOT / ".cache") -> Path:
+def build(source_wheel: Path, out_dir: Path, mubeng: bool = True) -> Path:
     version, tag = wheel_tags(source_wheel)
     with tempfile.TemporaryDirectory(prefix="stealthwright-") as work:
         work_dir = Path(work)
@@ -242,12 +268,8 @@ def build(source_wheel: Path, out_dir: Path, cache: Path = ROOT / ".cache") -> P
 
         package = patch_client(work_dir)
         licenses.update(add_fingerprint(package))
-        platform_tag = tag.split("-", 2)[2]
-        mubeng = cache / f"mubeng-{platform_tag}{'.exe' if platform_tag.startswith('win') else ''}"
-        if mubeng.exists():
-            licenses.update(add_mubeng(package, mubeng))
-        else:
-            print(f"no {mubeng}: the wheel is without mubeng (see vendor/mubeng/VENDORED.md)")
+        if mubeng:
+            licenses.update(add_mubeng(package, tag.split("-", 2)[2]))
         (package / "_stealthwright.json").write_text(json.dumps({
             "builder": __version__,
             "playwright": version,
@@ -275,6 +297,7 @@ def main() -> None:
     parser.add_argument("--wheel", type=Path, help="a local playwright wheel instead of a download")
     parser.add_argument("--out", type=Path, default=ROOT / "dist", help="output directory (default: %(default)s)")
     parser.add_argument("--cache", type=Path, default=ROOT / ".cache", help="download cache (default: %(default)s)")
+    parser.add_argument("--no-mubeng", action="store_true", help="leave out mubeng, which takes Go to compile")
     args = parser.parse_args()
 
     if args.wheel:
@@ -283,7 +306,7 @@ def main() -> None:
         args.cache.mkdir(parents=True, exist_ok=True)
         version = args.playwright or latest_playwright_version()
         source = download_playwright_wheel(version, args.platform, args.cache)
-    wheel = build(source, args.out, args.cache)
+    wheel = build(source, args.out, not args.no_mubeng)
     print(f"{PACKAGE} wheel: {wheel}")
 
 

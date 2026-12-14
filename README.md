@@ -26,6 +26,7 @@ Elle s'installe à côté de Playwright sans conflit.
 python -m builder                                    # dernier Playwright, plateforme courante
 python -m builder --playwright 1.66.0 --platform manylinux1_x86_64
 python -m builder --wheel playwright-1.66.0-py3-none-win_amd64.whl
+python -m builder --no-mubeng                        # sans Go : stealthwright.proxies demandera un mubeng installé à part
 pip install dist/stealthwright-1.66.0-py3-none-win_amd64.whl
 pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[fingerprint]"  # avec stealthwright.fingerprint
 pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[http]"         # avec stealthwright.http (curl_cffi, brotli, zstandard)
@@ -242,10 +243,10 @@ nouveau le défi.
 
 `stealthwright.proxies` garde les proxys d'une liste qui répondent et en donne un à chaque contexte.
 La vérification est faite par [mubeng](https://github.com/mubeng/mubeng) (Apache-2.0, Dwi Siswanto),
-un exécutable Go dont les sources sont dans `vendor/mubeng`. Le constructeur ne le compile pas : il met
-dans la roue celui qu'il trouve en `.cache/mubeng-<plateforme>[.exe]` (commande dans
-`vendor/mubeng/VENDORED.md`), avec les licences de ses modules Go. Sans ce fichier, la roue se construit
-sans mubeng. `mubeng=` puis `STEALTHWRIGHT_MUBENG` passent avant celui de la roue, et le `PATH` après.
+un exécutable Go dont les sources sont dans `vendor/mubeng`. Le constructeur le compile pour la
+plateforme de la roue (Windows, Linux ou macOS) et l'y met, avec les licences de ses modules Go. Il faut
+donc [Go](https://go.dev/dl/) pour construire la roue, pas pour s'en servir ; `--no-mubeng` s'en passe.
+`mubeng=` puis `STEALTHWRIGHT_MUBENG` passent avant celui de la roue, et le `PATH` après.
 
 ```py
 from stealthwright.proxies import ProxyPool
@@ -272,9 +273,10 @@ visiteur qui change d'adresse à chaque requête n'a rien d'un visiteur.
   `{{NOM}}` par une variable.
 - **Un proxy qui répond n'est pas un proxy sûr.** mubeng ne vérifie pas le certificat d'ipinfo.io : un
   proxy malveillant peut mentir sur son pays.
-- **Vulnérabilités connues.** `govulncheck` en signale 11 dans mubeng et ses dépendances à cette version,
-  surtout des dénis de service (liste dans `vendor/mubeng/VENDORED.md`). Un processus par proxy et un
-  délai maximal en limitent l'effet.
+- **Dépendances mises à jour.** Celles d'origine et Go 1.27.4 avaient 11 vulnérabilités connues qui
+  touchaient mubeng, surtout des dénis de service. `go.mod` impose ici Go 1.27.5 et des versions
+  corrigées : `govulncheck` n'en signale plus aucune (2026-12-14, détail dans
+  `vendor/mubeng/VENDORED.md`).
 - Chromium ne gère pas les identifiants d'un proxy SOCKS5.
 
 ## File de tâches navigateur (huey)
