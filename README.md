@@ -238,6 +238,45 @@ curl_cffi seul reçoit le défi (403). Une fois le défi passé par le navigateu
 obtient la page (200), en navigation comme en `fetch`. La même `Session` sans les cookies reçoit de
 nouveau le défi.
 
+## Pool de proxys (mubeng)
+
+`stealthwright.proxies` garde les proxys d'une liste qui répondent et en donne un à chaque contexte.
+La vérification est faite par [mubeng](https://github.com/mubeng/mubeng) (Apache-2.0, Dwi Siswanto),
+un exécutable Go dont les sources sont dans `vendor/mubeng`. Le constructeur ne le compile pas : il met
+dans la roue celui qu'il trouve en `.cache/mubeng-<plateforme>[.exe]` (commande dans
+`vendor/mubeng/VENDORED.md`), avec les licences de ses modules Go. Sans ce fichier, la roue se construit
+sans mubeng. `mubeng=` puis `STEALTHWRIGHT_MUBENG` passent avant celui de la roue, et le `PATH` après.
+
+```py
+from stealthwright.proxies import ProxyPool
+
+pool = ProxyPool.from_file("proxies.txt")          # une URL par ligne : http://user:pass@hote:port
+pool.check(countries=["DE", "FR"], timeout=15)     # garde ceux qui répondent, dans ces pays
+proxy = pool.next()                                # à tour de rôle, ou method="random"
+context = browser.new_context(**proxy.context_options())     # le proxy et son fuseau horaire
+pool.remove(proxy)                                 # s'il ne marche plus
+```
+
+`check()` interroge ipinfo.io à travers chaque proxy et note son IP, son pays, sa ville, son fuseau, son
+opérateur et son temps de réponse. `proxy.settings` est l'option `proxy` de `launch()`, de
+`stealthwright.http.Session` et de `fingerprint.generate()`. La rotation se fait par contexte : un
+visiteur qui change d'adresse à chaque requête n'a rien d'un visiteur.
+
+- **Le serveur rotatif de mubeng (`-a`) n'est pas utilisé.** Il déchiffre le HTTPS et le renvoie avec le
+  TLS de Go, sans vérifier les certificats, et ajoute `X-Forwarded-For`. Le site ne verrait plus
+  Chrome. Ici le navigateur se connecte lui-même au proxy.
+- **Un processus mubeng par proxy.** Ses vérifications parallèles partagent un client HTTP et un
+  résultat : un proxy pourrait recevoir l'adresse d'un autre.
+- **Secrets.** Les identifiants passent par un fichier temporaire privé, pas par la ligne de commande.
+  Une URL avec `{{NOM}}` est refusée et mubeng ne reçoit pas l'environnement : il y remplacerait
+  `{{NOM}}` par une variable.
+- **Un proxy qui répond n'est pas un proxy sûr.** mubeng ne vérifie pas le certificat d'ipinfo.io : un
+  proxy malveillant peut mentir sur son pays.
+- **Vulnérabilités connues.** `govulncheck` en signale 11 dans mubeng et ses dépendances à cette version,
+  surtout des dénis de service (liste dans `vendor/mubeng/VENDORED.md`). Un processus par proxy et un
+  délai maximal en limitent l'effet.
+- Chromium ne gère pas les identifiants d'un proxy SOCKS5.
+
 ## File de tâches navigateur (huey)
 
 `stealthwright.tasks` fait tourner des tâches de navigateur dans une file
@@ -588,6 +627,12 @@ variables d'environnement), aucun navigateur lancé. Il vérifie aussi l'ordre I
 qu'en HTTPS, comme en vrai, le client ouvre un tunnel `CONNECT` vers `geolite.info:443` par le proxy,
 avec ses identifiants. Avec `STEALTHWRIGHT_TEST_NETWORK=1`, `MAXMIND_ACCOUNT_ID` et
 `MAXMIND_LICENSE_KEY`, une vraie recherche.
+
+`tests/test_proxies.py` vérifie le pool de proxys : lecture des URL et des fichiers, rotation, retrait,
+`check()` avec un programme qui tient la place de mubeng (un processus par proxy, pays, identifiants
+hors de la ligne de commande, environnement vide, fichier effacé), puis deux contextes du navigateur
+qui passent chacun par leur proxy. Si la roue contient mubeng, un test lance le vrai, hors réseau : un proxy
+local y joue ipinfo.io.
 
 `tests/test_apscheduler.py` vérifie que `stealthwright.apscheduler` est bien APScheduler 3.11.3
 (version, licence, modules qui s'importent entre eux dans `stealthwright`), que ses alias de

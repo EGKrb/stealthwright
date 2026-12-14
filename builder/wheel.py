@@ -106,7 +106,7 @@ def write_wheel(package_dir: Path, version: str, tag: str, requires: list[str], 
             # Keeps the executable bit of node on Linux and macOS: pip and uv set it only for an entry
             # of a Unix system whose mode says a regular file (S_IFREG).
             info.create_system = 3
-            info.external_attr = (stat.S_IFREG | (0o755 if path.name in ("node", "xdg-open") else 0o644)) << 16
+            info.external_attr = (stat.S_IFREG | (0o755 if path.name in ("node", "xdg-open", "mubeng") else 0o644)) << 16
             archive.writestr(info, data)
             record.append(f"{arcname},{_record_hash(data)},{len(data)}")
         for arcname, data in files.items():

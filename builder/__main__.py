@@ -12,6 +12,7 @@ import email
 import json
 import re
 import shutil
+import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
@@ -196,7 +197,35 @@ def add_fingerprint(package: Path) -> dict[str, bytes]:
     return licenses
 
 
-def build(source_wheel: Path, out_dir: Path) -> Path:
+def add_mubeng(package: Path, executable: Path) -> dict[str, bytes]:
+    """Puts a compiled mubeng in the package; returns its licenses and those of the Go modules in it."""
+    target = package / "_mubeng" / f"mubeng{executable.suffix if executable.suffix == '.exe' else ''}"
+    target.parent.mkdir()
+    shutil.copyfile(executable, target)
+    licenses = {f"mubeng/{name}": (ROOT / "vendor" / "mubeng" / name).read_bytes() for name in ("LICENSE", "NOTICE")}
+
+    def go(*arguments: str) -> str:
+        return subprocess.run(["go", *arguments], check=True, capture_output=True, encoding="utf-8").stdout
+
+    modules = Path(go("env", "GOMODCACHE").strip())
+    sources = {"go": Path(go("env", "GOROOT").strip())}
+    for line in go("version", "-m", str(executable)).splitlines():
+        kind, *rest = line.split() or [""]
+        if kind in ("dep", "=>"):
+            name, version = rest[:2]
+            # The module cache writes an upper case letter as ! and the lower case one.
+            escaped = re.sub("[A-Z]", lambda letter: "!" + letter[0].lower(), f"{name}@{version}")
+            sources[name] = modules / escaped
+    for name, directory in sources.items():
+        found = [p for p in directory.iterdir() if p.is_file() and re.match(r"(LICEN[CS]E|COPYING|NOTICE)", p.name, re.I)]
+        if not found:
+            print(f"mubeng: no license file in {name}")
+        for path in found:
+            licenses[f"mubeng/modules/{name}/{path.name}"] = path.read_bytes()
+    return licenses
+
+
+def build(source_wheel: Path, out_dir: Path, cache: Path = ROOT / ".cache") -> Path:
     version, tag = wheel_tags(source_wheel)
     with tempfile.TemporaryDirectory(prefix="stealthwright-") as work:
         work_dir = Path(work)
@@ -213,6 +242,12 @@ def build(source_wheel: Path, out_dir: Path) -> Path:
 
         package = patch_client(work_dir)
         licenses.update(add_fingerprint(package))
+        platform_tag = tag.split("-", 2)[2]
+        mubeng = cache / f"mubeng-{platform_tag}{'.exe' if platform_tag.startswith('win') else ''}"
+        if mubeng.exists():
+            licenses.update(add_mubeng(package, mubeng))
+        else:
+            print(f"no {mubeng}: the wheel is without mubeng (see vendor/mubeng/VENDORED.md)")
         (package / "_stealthwright.json").write_text(json.dumps({
             "builder": __version__,
             "playwright": version,
@@ -248,7 +283,7 @@ def main() -> None:
         args.cache.mkdir(parents=True, exist_ok=True)
         version = args.playwright or latest_playwright_version()
         source = download_playwright_wheel(version, args.platform, args.cache)
-    wheel = build(source, args.out)
+    wheel = build(source, args.out, args.cache)
     print(f"{PACKAGE} wheel: {wheel}")
 
 
