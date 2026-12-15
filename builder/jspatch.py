@@ -512,6 +512,36 @@ function swLinuxLanguage(env, args, options, name) {
 }
 """
 
+# WebRTC sends its UDP outside the proxy: through a STUN server, any page learns the address of the machine
+# (measured 2026-12-15, Chrome 158 and Firefox 162 with a proxy: a srflx candidate with the address of the
+# box). Chromium: the webrtc.ip_handling_policy preference of the profile, read by the contexts too (the
+# --force-webrtc-ip-handling-policy switch is not); disable_non_proxied_udp leaves WebRTC no candidate,
+# with or without proxy. A profile that has its own value keeps it. Firefox: proxy_only_if_behind_proxy,
+# only when the context or the browser has a proxy. STEALTHWRIGHT_ALLOW_WEBRTC_UDP=1 leaves both as they are.
+WEBRTC_HELPER = """\
+function swWebRtcPolicy(name, options, userDataDir) {
+  if (process.env.STEALTHWRIGHT_ALLOW_WEBRTC_UDP)
+    return;
+  if (name === "firefox") {
+    options.firefoxUserPrefs = { "media.peerconnection.ice.proxy_only_if_behind_proxy": true, ...options.firefoxUserPrefs };
+  } else if (name === "chromium") {
+    const fs = require("fs"), path = require("path"), file = path.join(userDataDir, "Default", "Preferences");
+    let preferences = {};
+    try {
+      preferences = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch (error) {
+      if (error.code !== "ENOENT")
+        return;
+    }
+    if (!preferences || typeof preferences !== "object" || preferences.webrtc?.ip_handling_policy)
+      return;
+    preferences.webrtc = { ...preferences.webrtc, ip_handling_policy: "disable_non_proxied_udp" };
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(preferences));
+  }
+}
+"""
+
 HEADLESS_PREPARE = SETTINGS_PREPARE + '        if (this._name === "chromium" && options.headless && !ignoreAllDefaultArgs) {\n          const swIdentity = swHeadlessIdentity(executable, args, options.chromiumSandbox !== true);\n          if (swIdentity) {\n            options.__swIdentity = swIdentity;\n            browserArguments.unshift(`--user-agent=${swIdentity.userAgent}`);\n          }\n        }\n        return { executable, browserArguments, userDataDir, artifactsDir, tempDirectories };\n'
 
 HEADLESS_CONNECT = '        browser._isEdge = version3.product.startsWith("Edg/");\n        browser._swHardwareConcurrency = +swLaunchSetting(options.originalLaunchOptions, "hardware-concurrency") || void 0;\n        const swIdentity = options.originalLaunchOptions?.__swIdentity;\n        if (swIdentity && version3.userAgent === swIdentity.userAgent) {\n          browser.options.headful = false;\n          browser._swUserAgent = swIdentity.userAgent;\n          browser._swUserAgentMetadata = swIdentity.metadata;\n          if (swIdentity.metadata.fullVersion && swIdentity.metadata.fullVersion !== browser._version && swIdentity.cacheFile)\n            require("fs").rmSync(swIdentity.cacheFile, { force: true });\n        } else if (!browser.options.headful && version3.userAgent.includes("HeadlessChrome/") && !process.env.STEALTHWRIGHT_KEEP_HEADLESS_USER_AGENT) {\n'
@@ -1104,10 +1134,13 @@ def driver_patches(binding_name: str, controller_name: str) -> list[Patch]:
 
     patches += [
         Patch("headless screen helper", CR_BROWSER, "function shouldProxyLoopback(bypass) {",
-              HEADLESS_SCREEN_HELPER + HEADLESS_IDENTITY_HELPER + LINUX_LANGUAGE_HELPER + "function shouldProxyLoopback(bypass) {"),
+              HEADLESS_SCREEN_HELPER + HEADLESS_IDENTITY_HELPER + LINUX_LANGUAGE_HELPER + WEBRTC_HELPER + "function shouldProxyLoopback(bypass) {"),
         Patch("linux display language", BROWSER_TYPE,
               "          env: this.amendEnvironment(env, prepared.userDataDir, isPersistent, options),\n",
               "          env: swLinuxLanguage(this.amendEnvironment(env, prepared.userDataDir, isPersistent, options), prepared.browserArguments, options, this._name),\n"),
+        Patch("webrtc outside the proxy", BROWSER_TYPE,
+              "        await this.prepareUserDataDir(options, userDataDir);\n",
+              "        swWebRtcPolicy(this._name, options, userDataDir);\n        await this.prepareUserDataDir(options, userDataDir);\n"),
         Patch("headless user agent switch", BROWSER_TYPE,
               "        return { executable, browserArguments, userDataDir, artifactsDir, tempDirectories };\n", HEADLESS_PREPARE),
         # Without a channel nor an executable: the installed Google Chrome. Playwright's Chromium has no

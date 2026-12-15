@@ -56,6 +56,7 @@ the same ones for everybody: **build your own wheel to have names of your own.**
 - `Runtime.enable` is never sent: the driver creates and finds the execution contexts another way, in
   pages, iframes, workers and service workers.
 - `navigator.webdriver`, the automation switches and the features Playwright turns off.
+- WebRTC no longer gives pages the address of the machine from behind a proxy (Chrome and Firefox).
 - `HeadlessChrome` in the user agent and Client Hints, service workers included, and the
   1280x720 screen and window of the headless mode.
 - The `__playwright__binding__` globals, and the traces of exposed functions and init scripts.

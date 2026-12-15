@@ -58,6 +58,7 @@ produit jamais un driver à moitié patché.
 | `//# sourceURL=` des scripts d'init lus depuis un fichier | Retiré côté client. |
 | `HeadlessChrome/` dans l'user agent (headless) | `--headless` fait dire `HeadlessChrome/` à tous les user agents, y compris celui qu'un service worker reçoit du navigateur à son démarrage, hors de portée de CDP. Seul le switch `--user-agent` l'atteint, mais Chrome ne remplit alors que les Client Hints de base. Au premier lancement d'un exécutable, stealthwright le lance donc brièvement en headless sur une page locale (`--dump-dom`) qui écrit son user agent et toutes ses Client Hints, et garde le résultat en cache (`<temp>/stealthwright/identity-*.json`, une entrée par exécutable et par version ; environ 1 s, une seule fois). Le navigateur est ensuite lancé avec `--user-agent=…Chrome/<version>.0.0.0…`, et le driver redonne les Client Hints complètes aux pages, aux workers et aux service workers. Si la sonde échoue, le driver retombe sur une surcharge CDP (pages et workers dédiés seulement). Une option `user_agent` du contexte ou un `--user-agent` dans `args` reste prioritaire. |
 | Navigateur sans `channel` | Playwright prend son propre Chromium, qui n'a pas la marque « Google Chrome » dans ses Client Hints (rebrowser-bot-detector : « Chrome for Testing »). Lui donner cette marque serait un mensonge que trahit l'absence de Widevine. Sans `channel` ni `executable_path`, stealthwright prend donc le Google Chrome stable installé, en fenêtré comme en headless, et ne revient au Chromium de Playwright que si Chrome n'est pas installé. `STEALTHWRIGHT_BUNDLED_CHROMIUM=1` garde le Chromium de Playwright. |
+| WebRTC hors du proxy | WebRTC envoie son UDP sans passer par le proxy : par un serveur STUN, n'importe quelle page apprenait l'adresse de la machine (mesuré le 2026-12-15 avec un proxy : candidat `srflx` avec l'adresse de la box, sous Chrome 158 comme sous Firefox 162). Chromium : la préférence `webrtc.ip_handling_policy` vaut `disable_non_proxied_udp` dans le profil, que les contextes lisent aussi (le switch `--force-webrtc-ip-handling-policy` est sans effet) ; WebRTC n'a alors plus aucun candidat, avec ou sans proxy. Un profil persistant qui a sa propre valeur la garde ; sinon elle y est écrite. Firefox : `media.peerconnection.ice.proxy_only_if_behind_proxy`, qui ne coupe WebRTC que quand le contexte ou le navigateur a un proxy (`firefox_user_prefs` reste prioritaire). WebKit n'a pas WebRTC ici. `STEALTHWRIGHT_ALLOW_WEBRTC_UDP=1` laisse WebRTC tel quel. |
 | Headless avec le Chromium de Playwright | Playwright prend `chromium-headless-shell`, qui n'a pas de cadre de fenêtre (`outerHeight` = `innerHeight`) et se déclare `HeadlessChrome` dans ses Client Hints. stealthwright prend le Chromium complet (nouveau headless) s'il est installé (`stealthwright install chromium` installe les deux). `STEALTHWRIGHT_HEADLESS_SHELL=1` garde le shell. |
 
 ### `isolated_context`
@@ -571,6 +572,11 @@ Sous Linux, la suite passe avec le Chromium de Playwright et Firefox
 (`STEALTHWRIGHT_TEST_CHANNEL=chromium`, `-k "not webkit"`). Chrome y laisse `platformVersion` vide, y
 prend sa langue d'affichage dans `LANGUAGE` (le driver la lui donne d'après `--lang`, que seul Windows
 lit) et y utilise par défaut le cache simple : les tests en tiennent compte.
+
+`tests/test_webrtc.py` lance un serveur STUN local qui répond par une adresse fixe, celle qu'il prête à
+la machine. Derrière un proxy, ni Chrome ni Firefox ne doivent la donner à une page. Elle doit
+réapparaître quand la protection est levée (profil qui garde WebRTC, préférence Firefox,
+`STEALTHWRIGHT_ALLOW_WEBRTC_UDP=1`) : le test vérifie ainsi qu'il voit bien une fuite.
 
 `tests/test_events.py` couvre la console, les erreurs de page (y compris que les domaines `Console` et
 `Debugger` ne coûtent rien tant que personne n'écoute, et que les getters `stack` et `message` propres
