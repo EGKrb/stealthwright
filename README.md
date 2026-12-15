@@ -42,6 +42,7 @@ The optional modules need extras: `pip install "stealthwright-1.66.0-py3-none-wi
 python -m builder                                                   # latest Playwright, this platform
 python -m builder --playwright 1.66.0 --platform manylinux1_x86_64
 python -m builder --no-mubeng                                       # without Go
+python -m builder --post 1                                          # 1.66.0.post1: a later build, same Playwright
 ```
 
 The builder needs Python 3.10 or later and, for mubeng, [Go](https://go.dev/dl/). Each patch is

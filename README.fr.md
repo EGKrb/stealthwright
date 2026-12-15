@@ -29,6 +29,7 @@ python -m builder                                    # dernier Playwright, plate
 python -m builder --playwright 1.66.0 --platform manylinux1_x86_64
 python -m builder --wheel playwright-1.66.0-py3-none-win_amd64.whl
 python -m builder --no-mubeng                        # sans Go : stealthwright.proxies demandera un mubeng installé à part
+python -m builder --post 1                           # 1.66.0.post1 : une nouvelle construction, même Playwright
 pip install dist/stealthwright-1.66.0-py3-none-win_amd64.whl
 pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[fingerprint]"  # avec stealthwright.fingerprint
 pip install "dist/stealthwright-1.66.0-py3-none-win_amd64.whl[http]"         # avec stealthwright.http (curl_cffi, brotli, zstandard)

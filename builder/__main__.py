@@ -251,7 +251,7 @@ def add_mubeng(package: Path, platform_tag: str) -> dict[str, bytes]:
     return licenses
 
 
-def build(source_wheel: Path, out_dir: Path, mubeng: bool = True) -> Path:
+def build(source_wheel: Path, out_dir: Path, mubeng: bool = True, post: int = 0) -> Path:
     version, tag = wheel_tags(source_wheel)
     with tempfile.TemporaryDirectory(prefix="stealthwright-") as work:
         work_dir = Path(work)
@@ -280,7 +280,7 @@ def build(source_wheel: Path, out_dir: Path, mubeng: bool = True) -> Path:
 
         readme = (ROOT / "README.md").read_text(encoding="utf-8") if (ROOT / "README.md").exists() else ""
         wheel = write_wheel(
-            package, version, tag,
+            package, f"{version}.post{post}" if post else version, tag,
             requires=[*(metadata.get_all("Requires-Dist") or []), *FINGERPRINT_REQUIRES, *HTTP_REQUIRES, *IPINFO_REQUIRES, *GEOIP2_REQUIRES, *APSCHEDULER_REQUIRES],
             extras=["fingerprint", "http", "ipinfo", "geoip2", "apscheduler"],
             requires_python=metadata.get("Requires-Python", ">=3.9"),
@@ -297,6 +297,8 @@ def main() -> None:
     parser.add_argument("--wheel", type=Path, help="a local playwright wheel instead of a download")
     parser.add_argument("--out", type=Path, default=ROOT / "dist", help="output directory (default: %(default)s)")
     parser.add_argument("--cache", type=Path, default=ROOT / ".cache", help="download cache (default: %(default)s)")
+    parser.add_argument("--post", type=int, default=0, metavar="N",
+                        help="number the wheel <playwright version>.postN: a later build for the same Playwright")
     parser.add_argument("--no-mubeng", action="store_true", help="leave out mubeng, which takes Go to compile")
     args = parser.parse_args()
 
@@ -306,7 +308,7 @@ def main() -> None:
         args.cache.mkdir(parents=True, exist_ok=True)
         version = args.playwright or latest_playwright_version()
         source = download_playwright_wheel(version, args.platform, args.cache)
-    wheel = build(source, args.out, not args.no_mubeng)
+    wheel = build(source, args.out, not args.no_mubeng, args.post)
     print(f"{PACKAGE} wheel: {wheel}")
 
 
