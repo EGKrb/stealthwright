@@ -241,6 +241,9 @@ curl_cffi seul reçoit le défi (403). Une fois le défi passé par le navigateu
 obtient la page (200), en navigation comme en `fetch`. La même `Session` sans les cookies reçoit de
 nouveau le défi.
 
+Avec un proxy `socks5://` ou `socks4://`, c'est le proxy qui résout les noms, comme dans Chrome : le
+DNS de la machine ne voit pas les sites visités.
+
 ## Pool de proxys (mubeng)
 
 `stealthwright.proxies` garde les proxys d'une liste qui répondent et en donne un à chaque contexte.

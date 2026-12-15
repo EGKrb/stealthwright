@@ -1076,16 +1076,16 @@ def _fetch_arguments(method: str, url: str, data: Any, json: Any, content: Any, 
 # --- the session -------------------------------------------------------------------------------
 
 def _proxy_url(proxy: Union[str, Mapping[str, str], None]) -> Optional[str]:
-    if proxy is None or isinstance(proxy, str):
-        return proxy
-    server = proxy["server"]
-    if "://" not in server:
-        server = "http://" + server
-    if proxy.get("username"):
-        scheme, rest = server.split("://", 1)
-        credentials = quote(proxy["username"], safe="") + ":" + quote(proxy.get("password") or "", safe="")
-        server = f"{scheme}://{credentials}@{rest}"
-    return server
+    if not proxy:
+        return None
+    settings = {"server": proxy} if isinstance(proxy, str) else proxy
+    server = settings["server"]
+    scheme, rest = server.split("://", 1) if "://" in server else ("http", server)
+    # As Chrome, the SOCKS proxy resolves the names: with socks5://, curl asks the DNS of this machine.
+    scheme = {"socks5": "socks5h", "socks4": "socks4a"}.get(scheme, scheme)
+    if settings.get("username"):
+        rest = quote(settings["username"], safe="") + ":" + quote(settings.get("password") or "", safe="") + "@" + rest
+    return f"{scheme}://{rest}"
 
 
 def _with_params(url: str, params: Any) -> str:

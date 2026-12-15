@@ -1145,3 +1145,32 @@ def test_http3_like_the_browser(context):
     assert data["quic"] == browser["quic"]
     assert data["http3"]["perk_hash_normalized"] == browser["http3"]["perk_hash_normalized"]
     assert data["tls"]["ja3n"]["hash"] == browser["tls"]["ja3n"]["hash"]
+
+
+def test_a_socks_proxy_resolves_the_names():
+    """Not the DNS of this machine, which would say which sites it goes to."""
+    import socketserver
+
+    asked = []
+
+    class Socks(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.recv(300)
+            self.request.sendall(b"\x05\x00")
+            asked.append(self.request.recv(300)[3])  # 3: a name; 1: an address
+
+    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Socks)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    identity = swhttp.Identity("Mozilla/5.0 Chrome/150.0.0.0", "", "?0", "", "*/*", "en")
+    try:
+        address = f"127.0.0.1:{server.server_address[1]}"
+        for proxy in (f"socks5://{address}", {"server": f"socks5://{address}"}):
+            with swhttp.Session(identity=identity, proxy=proxy, timeout=5) as http, pytest.raises(OSError):
+                http.get("http://localhost/")
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert asked == [3, 3]
+    assert swhttp._proxy_url({"server": "socks5://a:1", "username": "u", "password": "p@"}) == "socks5h://u:p%40@a:1"
+    assert swhttp._proxy_url("socks4://a:1") == "socks4a://a:1"
+    assert swhttp._proxy_url("a:1") == "http://a:1" and swhttp._proxy_url(None) is None
