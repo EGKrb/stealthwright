@@ -550,6 +550,10 @@ uv pip install --python .venv-test pytest pytest-timeout playwright==1.66.0 apif
 .venv-test/Scripts/python -m pytest          # STEALTHWRIGHT_TEST_HEADED=1 pour voir le navigateur
 ```
 
+pytest-timeout arrête un test après 60 s, mais ne surveille pas la fin de Python après les tests : si
+elle dure plus de 2 minutes (`STEALTHWRIGHT_TEST_EXIT_WATCHDOG`, en secondes, 0 pour l'enlever), les
+piles de tous les threads sont écrites et le processus s'arrête.
+
 `tests/test_stealth.py` sert une page de détection locale (`tests/pages/detect.html`) et vérifie
 d'abord qu'elle détecte bien Playwright d'origine, puis qu'elle ne détecte pas stealthwright.
 Sur Chrome 158, l'ancienne sonde de `Runtime.enable` (un getter sur `Error.stack`, lu par le

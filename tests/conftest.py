@@ -14,6 +14,19 @@ HEADLESS = os.environ.get("STEALTHWRIGHT_TEST_HEADED") != "1"
 LINUX = sys.platform.startswith("linux")
 
 
+EXIT_WATCHDOG = float(os.environ.get("STEALTHWRIGHT_TEST_EXIT_WATCHDOG", "120"))
+
+
+def pytest_unconfigure(config):
+    """pytest-timeout watches the tests, not the end of Python after them, which waits for the threads
+    still running (those of a ThreadPoolExecutor too): if it takes longer than EXIT_WATCHDOG seconds,
+    the stacks of all threads are written and the process ends, instead of hanging for good."""
+    if EXIT_WATCHDOG > 0:
+        import faulthandler
+
+        faulthandler.dump_traceback_later(EXIT_WATCHDOG, exit=True, file=sys.__stderr__)
+
+
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *args):
         pass

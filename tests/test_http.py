@@ -109,7 +109,9 @@ def echo_tls():
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(os.path.join(certs, "localhost.pem"), os.path.join(certs, "localhost-key.pem"))
     tls.set_alpn_protocols(["http/1.1"])
-    server.socket = tls.wrap_socket(server.socket, server_side=True)
+    # The handshake in the thread of the request, not in accept(): a client that connects and says
+    # nothing (a socket Chrome opens ahead) would stop the server, and its shutdown() with it.
+    server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f"https://127.0.0.1:{server.server_address[1]}"
     server.shutdown()
@@ -1160,6 +1162,7 @@ def test_a_socks_proxy_resolves_the_names():
             asked.append(self.request.recv(300)[3])  # 3: a name; 1: an address
 
     server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Socks)
+    server.daemon_threads, server.block_on_close = True, False  # server_close() would wait for a client that stays
     threading.Thread(target=server.serve_forever, daemon=True).start()
     identity = swhttp.Identity("Mozilla/5.0 Chrome/150.0.0.0", "", "?0", "", "*/*", "en")
     try:
